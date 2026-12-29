@@ -1,0 +1,27 @@
+[package]
+name = "ibkr-desktop"
+version = "0.1.0"
+description = "IBKR Desktop Trading Terminal built with Tauri v2, Rust, SQLite, React, and KLineChart"
+authors = ["davexpro"]
+edition = "2021"
+
+[lib]
+name = "ibkr_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["full"] }
+ibapi = { version = "6.3", default-features = false, features = ["async"] }
+rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+chrono = { version = "0.4", features = ["serde"] }
+thiserror = "2"
+dirs = "6"
+rand = "0.9"
+time = "0.3"

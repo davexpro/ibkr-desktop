@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">
+  <defs>
+    <linearGradient id="obs-bg" x1="0.1" y1="0.06" x2="0.92" y2="0.94" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#2A2B37"/>
+      <stop offset="0.5" stop-color="#23232D"/>
+      <stop offset="1" stop-color="#191922"/>
+    </linearGradient>
+    <linearGradient id="gold-main" x1="0.1" y1="0.06" x2="0.9" y2="0.94" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#FFF0B8"/>
+      <stop offset="0.3" stop-color="#F5CA4C"/>
+      <stop offset="0.68" stop-color="#D4A329"/>
+      <stop offset="1" stop-color="#9A6D14"/>
+    </linearGradient>
+    <linearGradient id="gold-shadow" x1="0.85" y1="1" x2="0" y2="0" gradientUnits="objectBoundingBox">
+      <stop offset="0" stop-color="#BA8B20"/>
+      <stop offset="0.55" stop-color="#61481A"/>
+      <stop offset="1" stop-color="#1F1E27"/>
+    </linearGradient>
+  </defs>
+  <rect width="24" height="24" rx="5.5" fill="url(#obs-bg)"/>
+  <g transform="translate(5.8 3.2) scale(0.73)">
+    <path d="M10.624,46.582H0V34.9Z" transform="translate(0 -22.582)" fill="url(#gold-shadow)"/>
+    <circle cx="3.176" cy="3.176" r="3.176" transform="translate(5.965 12)" fill="url(#gold-main)"/>
+    <path d="M10.624,0,0,12.318V24Z" fill="url(#gold-main)"/>
+  </g>
+</svg>

@@ -1,0 +1,185 @@
+@import "tailwindcss";
+
+:root {
+  color-scheme: light dark;
+
+  &:has(> head > meta[name="color-scheme"][content="dark"]) {
+    color-scheme: dark;
+  }
+
+  &:has(> head > meta[name="color-scheme"][content="light"]) {
+    color-scheme: light;
+  }
+
+  /* Version B Carbon Cockpit palette (Dark exact spec + crisp Light variant) */
+  --bg-canvas: light-dark(#eef2f7, #0b0e14);
+  --bg-panel: light-dark(#ffffff, #131722);
+  --bg-elevated: light-dark(#f4f7fb, #181c25);
+  --bg-hover: light-dark(#e9eef6, #1e2433);
+  --bg-active: light-dark(#fff8e6, rgba(240, 185, 11, 0.1));
+  --border-hairline: light-dark(#d8dfea, #222630);
+  --border-strong: light-dark(#c0cad8, #2f3545);
+
+  --text-primary: light-dark(#0f172a, #e6edf7);
+  --text-secondary: light-dark(#475569, #8d97ab);
+  --text-muted: light-dark(#64748b, #616b80);
+
+  /* US Market standard Up/Down + Binance Warm Gold Accent */
+  --color-up: light-dark(#00996c, #00c087);
+  --color-up-soft: light-dark(rgba(0, 153, 108, 0.12), rgba(0, 192, 135, 0.14));
+  --color-up-hover: light-dark(#00825b, #00d496);
+
+  --color-down: light-dark(#df2d48, #f6465d);
+  --color-down-soft: light-dark(rgba(223, 45, 72, 0.12), rgba(246, 70, 93, 0.15));
+  --color-down-hover: light-dark(#c7223c, #ff586e);
+
+  --color-gold: light-dark(#c28500, #f0b90b);
+  --color-gold-soft: light-dark(rgba(194, 133, 0, 0.12), rgba(240, 185, 11, 0.14));
+  --color-gold-ink: light-dark(#ffffff, #0b0e14);
+
+  --color-accent: light-dark(#2563eb, #3b82f6);
+  --color-accent-soft: light-dark(rgba(37, 99, 235, 0.12), rgba(59, 130, 246, 0.16));
+
+  --itm-call-bg: light-dark(rgba(0, 153, 108, 0.06), rgba(0, 192, 135, 0.065));
+  --itm-put-bg: light-dark(rgba(223, 45, 72, 0.06), rgba(246, 70, 93, 0.065));
+
+  --scrollbar-thumb: light-dark(#b7c2d3, #2d3444);
+  --scrollbar-track: light-dark(#eef2f7, #131722);
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  width: 100vw;
+  height: 100vh;
+  overflow: hidden;
+  background-color: var(--bg-canvas);
+  color: var(--text-primary);
+  font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "PingFang SC", "Inter", "Segoe UI", Roboto, sans-serif;
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.font-num {
+  font-family: ui-monospace, "SF Mono", "JetBrains Mono", Menlo, Monaco, Consolas, monospace;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Standardized thin scrollbars with WebKit fallback per Modern Web Guidance */
+.terminal-scroll {
+  scrollbar-width: thin;
+  scrollbar-color: var(--scrollbar-thumb) var(--scrollbar-track);
+}
+
+@supports not (scrollbar-color: auto) {
+  .terminal-scroll {
+    scrollbar-width: auto;
+  }
+
+  .terminal-scroll::-webkit-scrollbar {
+    width: 6px;
+    height: 6px;
+  }
+
+  .terminal-scroll::-webkit-scrollbar-thumb {
+    background: var(--scrollbar-thumb);
+  }
+
+  .terminal-scroll::-webkit-scrollbar-track {
+    background: var(--scrollbar-track);
+  }
+}
+
+/* Native <dialog> modal scroll containment per Modern Web Guidance */
+dialog:modal {
+  overscroll-behavior: contain;
+  background-color: var(--bg-panel);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  padding: 0;
+  margin: auto;
+  max-width: calc(100vw - 32px);
+}
+
+dialog::backdrop {
+  background-color: rgba(5, 8, 14, 0.72);
+  backdrop-filter: blur(2px);
+  overflow: hidden;
+  overscroll-behavior: contain;
+}
+
+/* Clean custom Binance-gold position percentage range slider */
+input[type="range"].gold-slider {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  border-radius: 999px;
+  outline: none;
+  cursor: pointer;
+}
+
+input[type="range"].gold-slider::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--color-gold);
+  border: 2px solid var(--bg-panel);
+  box-shadow: 0 0 0 1px var(--color-gold);
+  cursor: pointer;
+}
+
+input[type="range"].gold-slider::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  border-radius: 999px;
+  background: var(--color-gold);
+  border: 2px solid var(--bg-panel);
+  box-shadow: 0 0 0 1px var(--color-gold);
+  cursor: pointer;
+}
+
+/* Continuous smooth macro ticker marquee (pauses on hover) */
+@keyframes macro-marquee {
+  0% {
+    transform: translateX(0);
+  }
+  100% {
+    transform: translateX(-50%);
+  }
+}
+
+.macro-marquee-track {
+  display: flex;
+  width: max-content;
+  animation: macro-marquee 38s linear infinite;
+}
+
+.macro-marquee-viewport:hover .macro-marquee-track {
+  animation-play-state: paused;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .macro-marquee-track {
+    animation: none;
+  }
+}
+
+/* Hide number input spinners */
+input[type="number"]::-webkit-outer-spin-button,
+input[type="number"]::-webkit-inner-spin-button {
+  -webkit-appearance: none;
+  margin: 0;
+}
+
+input[type="number"] {
+  -moz-appearance: textfield;
+}

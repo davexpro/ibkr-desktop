@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <meta name="color-scheme" content="light dark" />
+    <link rel="icon" type="image/svg+xml" href="/ibkr-obsidian-gold.svg" />
+    <script>
+      (function () {
+        try {
+          var saved = localStorage.getItem("ibkr-desk-theme");
+          var mode = saved === "light" || saved === "dark" || saved === "system" ? saved : "dark";
+          var meta = document.querySelector('meta[name="color-scheme"]');
+          if (meta) {
+            meta.content = mode === "system" ? "light dark" : mode;
+          }
+          document.documentElement.dataset.themeMode = mode;
+        } catch (e) {
+          var fallbackMeta = document.querySelector('meta[name="color-scheme"]');
+          if (fallbackMeta) fallbackMeta.content = "dark";
+          document.documentElement.dataset.themeMode = "dark";
+        }
+      })();
+    </script>
+    <title>IBKR Desk — Pro US Equity Trading Terminal</title>
+  </head>
+  <body class="h-screen w-screen overflow-hidden antialiased select-none">
+    <div id="root" class="h-screen w-screen overflow-hidden"></div>
+    <script type="module" src="/src/main.tsx"></script>
+  </body>
+</html>
