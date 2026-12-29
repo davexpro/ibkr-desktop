@@ -109,9 +109,11 @@ export const TopBar: React.FC = () => {
 
         {/* Brand */}
         <div className="flex items-center gap-2 pr-1">
-          <span className="flex h-6 w-6 items-center justify-center bg-[var(--color-gold)] text-[var(--color-gold-ink)] font-num text-[11px] font-extrabold rounded-[5px] shrink-0">
-            IB
-          </span>
+          <img
+            src="/ibkr-obsidian-gold.svg"
+            alt="IBKR Desk"
+            className="h-6 w-6 shrink-0 select-none pointer-events-none"
+          />
           <span className="font-semibold tracking-tight text-[13px] text-[var(--text-primary)] whitespace-nowrap">
             {t.appName}
           </span>
