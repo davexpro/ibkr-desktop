@@ -1,13 +1,12 @@
 pub mod ibkr;
-pub mod mock;
 
 use async_trait::async_trait;
 use tauri::{AppHandle, Emitter};
 
 use crate::models::{
-    AccountSnapshot, AccountSummary, Bar, BarEvent, BrokerMode, BrokerStatus, LogLevel,
-    MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, Position, Quote, SystemLog,
-    Timeframe,
+    AccountSnapshot, AccountSummary, AppPreferences, Bar, BarEvent, BrokerConfig, BrokerMode,
+    BrokerStatus, LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, Position,
+    Quote, SymbolSearchItem, SystemLog, Timeframe,
 };
 
 pub const EVENT_BROKER_STATUS: &str = "broker:status";
@@ -17,7 +16,12 @@ pub const EVENT_MARKET_MACRO: &str = "market:macro";
 pub const EVENT_ACCOUNT_UPDATE: &str = "account:update";
 pub const EVENT_POSITION_UPDATE: &str = "position:update";
 pub const EVENT_ORDER_UPDATE: &str = "order:update";
+pub const EVENT_ORDERS_SNAPSHOT: &str = "orders:snapshot";
 pub const EVENT_SYSTEM_LOG: &str = "system:log";
+pub const EVENT_PREFERENCES_UPDATE: &str = "app:preferences";
+pub const EVENT_CONFIG_UPDATE: &str = "app:config";
+pub const EVENT_WATCHLIST_UPDATE: &str = "app:watchlist";
+pub const EVENT_OPTIONS_SYMBOL: &str = "options:select-symbol";
 
 #[derive(Clone)]
 pub struct EventBridge {
@@ -57,9 +61,29 @@ impl EventBridge {
         let _ = self.app.emit(EVENT_ORDER_UPDATE, order);
     }
 
+    pub fn emit_orders(&self, orders: &[OpenOrder]) {
+        let _ = self.app.emit(EVENT_ORDERS_SNAPSHOT, orders);
+    }
+
     pub fn emit_log(&self, level: LogLevel, source: impl Into<String>, message: impl Into<String>) {
         let log = SystemLog::new(level, source, message);
         let _ = self.app.emit(EVENT_SYSTEM_LOG, &log);
+    }
+
+    pub fn emit_preferences(&self, prefs: &AppPreferences) {
+        let _ = self.app.emit(EVENT_PREFERENCES_UPDATE, prefs);
+    }
+
+    pub fn emit_config(&self, config: &BrokerConfig) {
+        let _ = self.app.emit(EVENT_CONFIG_UPDATE, config);
+    }
+
+    pub fn emit_watchlist(&self, symbols: &[String]) {
+        let _ = self.app.emit(EVENT_WATCHLIST_UPDATE, symbols);
+    }
+
+    pub fn emit_options_symbol(&self, symbol: &str) {
+        let _ = self.app.emit(EVENT_OPTIONS_SYMBOL, symbol);
     }
 }
 
@@ -76,6 +100,8 @@ pub trait BrokerClient: Send + Sync {
         expiry: Option<String>,
     ) -> Result<OptionChainSnapshot, String>;
     async fn get_macro_tickers(&self) -> Result<Vec<MacroTicker>, String>;
+    async fn search_symbols(&self, query: &str) -> Result<Vec<SymbolSearchItem>, String>;
+    async fn set_market_data_mode(&self, mode: &str) -> Result<(), String>;
     async fn place_order(&self, req: OrderRequest) -> Result<OpenOrder, String>;
     async fn cancel_order(&self, order_id: i32) -> Result<(), String>;
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, String>;

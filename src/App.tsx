@@ -1,19 +1,21 @@
 import React, { useEffect, useState } from "react";
 import { BottomPanel } from "./components/BottomPanel";
 import { ChartPanel } from "./components/ChartPanel";
-import { ConnectionModal } from "./components/ConnectionModal";
 import { MacroTickerBar } from "./components/MacroTickerBar";
+import { OptionsChainWindow } from "./components/OptionsChainWindow";
 import { OrderTicket } from "./components/OrderTicket";
 import { ResizeHandle } from "./components/ResizeHandle";
+import { SettingsWindow } from "./components/SettingsWindow";
 import { ToastStack } from "./components/ToastStack";
 import { TopBar } from "./components/TopBar";
 import { Watchlist } from "./components/Watchlist";
-import { windowControls } from "./lib/tauri";
+import { getWindowLaunchParams, windowControls } from "./lib/tauri";
 import { useTradingStore } from "./store/useTradingStore";
 
-export const App: React.FC = () => {
+const MainTerminalWindow: React.FC = () => {
   const bootstrap = useTradingStore((s) => s.bootstrap);
   const watchlistCollapsed = useTradingStore((s) => s.watchlistCollapsed);
+  const showMacroBar = useTradingStore((s) => s.showMacroBar);
   const setWatchlistWidth = useTradingStore((s) => s.setWatchlistWidth);
   const setOrderTicketWidth = useTradingStore((s) => s.setOrderTicketWidth);
   const setBottomPanelHeight = useTradingStore((s) => s.setBottomPanelHeight);
@@ -50,15 +52,17 @@ export const App: React.FC = () => {
     };
 
     void syncMax();
-    windowControls.onResized(() => {
-      void syncMax();
-    }).then((fn) => {
-      if (active) {
-        unlisten = fn;
-      } else {
-        fn();
-      }
-    });
+    windowControls
+      .onResized(() => {
+        void syncMax();
+      })
+      .then((fn) => {
+        if (active) {
+          unlisten = fn;
+        } else {
+          fn();
+        }
+      });
 
     return () => {
       active = false;
@@ -66,7 +70,7 @@ export const App: React.FC = () => {
     };
   }, []);
 
-  // Global keyboard shortcuts: Cmd/Ctrl + B toggles Watchlist; Cmd/Ctrl + O toggles Options Chain
+  // Global keyboard shortcuts: Cmd/Ctrl + B Watchlist; Cmd/Ctrl + O Options Window; Cmd/Ctrl + , Settings Window
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -76,8 +80,10 @@ export const App: React.FC = () => {
         useTradingStore.getState().toggleWatchlistCollapsed();
       } else if (key === "o") {
         e.preventDefault();
-        const cur = useTradingStore.getState().centerView;
-        useTradingStore.getState().setCenterView(cur === "chart" ? "options" : "chart");
+        void useTradingStore.getState().openOptionsWindow();
+      } else if (key === ",") {
+        e.preventDefault();
+        void useTradingStore.getState().openSettingsWindow();
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -92,7 +98,7 @@ export const App: React.FC = () => {
           : "rounded-[12px] shadow-[inset_0_1px_0_rgba(255,255,255,0.08)]"
       }`}
     >
-      {/* Generously Spaced Frameless Custom Titlebar */}
+      {/* Generously Spaced 56px Frameless Custom Titlebar */}
       <TopBar />
 
       {/* Version B Main Cockpit with Draggable Width & Height Splitters */}
@@ -108,7 +114,7 @@ export const App: React.FC = () => {
                 }
                 onDragEnd={() => persistPreferences()}
                 onDoubleClick={() => {
-                  setWatchlistWidth(228);
+                  setWatchlistWidth(252);
                   persistPreferences();
                 }}
               />
@@ -123,7 +129,7 @@ export const App: React.FC = () => {
             }
             onDragEnd={() => persistPreferences()}
             onDoubleClick={() => {
-              setBottomPanelHeight(210);
+              setBottomPanelHeight(236);
               persistPreferences();
             }}
           />
@@ -138,7 +144,7 @@ export const App: React.FC = () => {
           }
           onDragEnd={() => persistPreferences()}
           onDoubleClick={() => {
-            setOrderTicketWidth(296);
+            setOrderTicketWidth(324);
             persistPreferences();
           }}
         />
@@ -146,13 +152,24 @@ export const App: React.FC = () => {
         <OrderTicket />
       </div>
 
-      {/* Bottom 28px Live Scrolling SPX / SPY / QQQ / VIX Macro Ticker Footer */}
-      <MacroTickerBar />
+      {/* Bottom Live Scrolling SPX / SPY / QQQ / VIX Macro Ticker Footer */}
+      {showMacroBar && <MacroTickerBar />}
 
-      <ConnectionModal />
       <ToastStack />
     </div>
   );
+};
+
+export const App: React.FC = () => {
+  const { kind, symbol } = getWindowLaunchParams();
+
+  if (kind === "settings") {
+    return <SettingsWindow />;
+  }
+  if (kind === "options") {
+    return <OptionsChainWindow initialSymbol={symbol} />;
+  }
+  return <MainTerminalWindow />;
 };
 
 export default App;

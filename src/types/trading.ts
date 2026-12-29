@@ -1,9 +1,11 @@
-export type BrokerMode = "mock" | "ibkr";
+export type BrokerMode = "ibkr";
 export type Language = "zh" | "en";
 export type ThemeMode = "dark" | "light" | "system";
 export type ResolvedTheme = "dark" | "light";
 export type CenterView = "chart" | "options";
 export type TicketAssetMode = "stock" | "option";
+export type TimeInForceKind = "DAY" | "GTC";
+export type MarketDataMode = "delayed_frozen" | "realtime";
 
 export interface BrokerConfig {
   host: string;
@@ -21,6 +23,27 @@ export interface AppPreferences {
   orderTicketWidth: number;
   bottomPanelHeight: number;
   marginCardHeight: number;
+  defaultOrderQty: number;
+  defaultTif: TimeInForceKind;
+  defaultOutsideRth: boolean;
+  confirmBeforeOrder: boolean;
+  maxOrderNotional: number;
+  marketDataMode: MarketDataMode;
+  showMacroBar: boolean;
+}
+
+export interface StorageInfo {
+  dbPath: string;
+  watchlistCount: number;
+  settingsCount: number;
+}
+
+export interface SymbolSearchItem {
+  symbol: string;
+  name: string;
+  exchange: string;
+  currency: string;
+  hasOptions: boolean;
 }
 
 export interface BrokerStatus {
@@ -48,7 +71,9 @@ export interface Quote {
   askSize: number;
   volume: number;
   turnover: number;
-  impliedVol: number;
+  impliedVol: number | null;
+  secType?: string;
+  multiplier?: number;
   session: string;
   timestamp: number;
 }
@@ -97,6 +122,8 @@ export interface Position {
   symbol: string;
   displaySymbol: string;
   isOption: boolean;
+  secType?: string;
+  multiplier?: number;
   quantity: number;
   avgCost: number;
   marketPrice: number;
@@ -124,6 +151,7 @@ export interface OrderRequest {
   quantity: number;
   limitPrice: number | null;
   stopPrice: number | null;
+  tif: TimeInForceKind;
   outsideRth: boolean;
   optionContract: OptionContractSpec | null;
 }
@@ -141,6 +169,7 @@ export interface OpenOrder {
   limitPrice: number | null;
   stopPrice: number | null;
   avgFillPrice: number | null;
+  tif: TimeInForceKind;
   outsideRth: boolean;
   status: string;
   timestamp: number;
@@ -176,11 +205,11 @@ export interface OptionLegQuote {
   askSize: number;
   volume: number;
   openInterest: number;
-  iv: number;
-  delta: number;
-  gamma: number;
-  theta: number;
-  vega: number;
+  iv: number | null;
+  delta: number | null;
+  gamma: number | null;
+  theta: number | null;
+  vega: number | null;
   itm: boolean;
 }
 
@@ -193,9 +222,9 @@ export interface OptionChainStrikeRow {
 export interface OptionChainSnapshot {
   symbol: string;
   underlyingPrice: number;
-  iv: number;
-  hv: number;
-  pcr: number;
+  iv: number | null;
+  hv: number | null;
+  pcr: number | null;
   expiries: OptionExpiryInfo[];
   selectedExpiry: string;
   rows: OptionChainStrikeRow[];

@@ -4,13 +4,12 @@ use serde::{Deserialize, Serialize};
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum BrokerMode {
-    Mock,
     Ibkr,
 }
 
 impl Default for BrokerMode {
     fn default() -> Self {
-        Self::Mock
+        Self::Ibkr
     }
 }
 
@@ -32,24 +31,66 @@ impl Default for BrokerConfig {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "UPPERCASE")]
+pub enum TimeInForceKind {
+    Day,
+    Gtc,
+}
+
+impl Default for TimeInForceKind {
+    fn default() -> Self {
+        Self::Day
+    }
+}
+
+impl TimeInForceKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Day => "DAY",
+            Self::Gtc => "GTC",
+        }
+    }
+
+    pub fn from_str_lossy(s: &str) -> Self {
+        if s.eq_ignore_ascii_case("GTC") {
+            Self::Gtc
+        } else {
+            Self::Day
+        }
+    }
+}
+
 fn default_watchlist_width() -> u32 {
-    228
+    252
 }
 fn default_order_ticket_width() -> u32 {
-    296
+    324
 }
 fn default_bottom_panel_height() -> u32 {
-    210
+    236
 }
 fn default_margin_card_height() -> u32 {
-    126
+    144
+}
+fn default_order_qty() -> f64 {
+    100.0
+}
+fn default_true() -> bool {
+    true
+}
+fn default_max_notional() -> f64 {
+    100_000.0
+}
+fn default_market_data_mode() -> String {
+    "delayed_frozen".to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
-    pub language: String,          // "zh" | "en"
-    pub theme_mode: String,        // "dark" | "light" | "system"
+    pub language: String, // "zh" | "en"
+    pub theme_mode: String, // "dark" | "light" | "system"
     pub watchlist_collapsed: bool,
     pub active_symbol: String,
     pub timeframe: Timeframe,
@@ -61,6 +102,20 @@ pub struct AppPreferences {
     pub bottom_panel_height: u32,
     #[serde(default = "default_margin_card_height")]
     pub margin_card_height: u32,
+    #[serde(default = "default_order_qty")]
+    pub default_order_qty: f64,
+    #[serde(default)]
+    pub default_tif: TimeInForceKind,
+    #[serde(default = "default_true")]
+    pub default_outside_rth: bool,
+    #[serde(default)]
+    pub confirm_before_order: bool,
+    #[serde(default = "default_max_notional")]
+    pub max_order_notional: f64,
+    #[serde(default = "default_market_data_mode")]
+    pub market_data_mode: String, // "delayed_frozen" | "realtime"
+    #[serde(default = "default_true")]
+    pub show_macro_bar: bool,
 }
 
 impl Default for AppPreferences {
@@ -75,8 +130,33 @@ impl Default for AppPreferences {
             order_ticket_width: default_order_ticket_width(),
             bottom_panel_height: default_bottom_panel_height(),
             margin_card_height: default_margin_card_height(),
+            default_order_qty: default_order_qty(),
+            default_tif: TimeInForceKind::Day,
+            default_outside_rth: true,
+            confirm_before_order: false,
+            max_order_notional: default_max_notional(),
+            market_data_mode: default_market_data_mode(),
+            show_macro_bar: true,
         }
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StorageInfo {
+    pub db_path: String,
+    pub watchlist_count: usize,
+    pub settings_count: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SymbolSearchItem {
+    pub symbol: String,
+    pub name: String,
+    pub exchange: String,
+    pub currency: String,
+    pub has_options: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -152,7 +232,11 @@ pub struct Quote {
     pub ask_size: f64,
     pub volume: f64,
     pub turnover: f64,
-    pub implied_vol: f64,
+    pub implied_vol: Option<f64>,
+    #[serde(default)]
+    pub sec_type: String,
+    #[serde(default)]
+    pub multiplier: f64,
     pub session: String,
     pub timestamp: i64,
 }
@@ -208,7 +292,7 @@ pub struct AccountSummary {
 impl Default for AccountSummary {
     fn default() -> Self {
         Self {
-            account_id: "DU8492014".to_string(),
+            account_id: "—".to_string(),
             net_liq: 0.0,
             buying_power: 0.0,
             cash: 0.0,
@@ -229,6 +313,10 @@ pub struct Position {
     pub symbol: String,
     pub display_symbol: String,
     pub is_option: bool,
+    #[serde(default)]
+    pub sec_type: String,
+    #[serde(default)]
+    pub multiplier: f64,
     pub quantity: f64,
     pub avg_cost: f64,
     pub market_price: f64,
@@ -278,6 +366,8 @@ pub struct OrderRequest {
     pub quantity: f64,
     pub limit_price: Option<f64>,
     pub stop_price: Option<f64>,
+    #[serde(default)]
+    pub tif: TimeInForceKind,
     pub outside_rth: bool,
     pub option_contract: Option<OptionContractSpec>,
 }
@@ -297,6 +387,8 @@ pub struct OpenOrder {
     pub limit_price: Option<f64>,
     pub stop_price: Option<f64>,
     pub avg_fill_price: Option<f64>,
+    #[serde(default)]
+    pub tif: TimeInForceKind,
     pub outside_rth: bool,
     pub status: String,
     pub timestamp: i64,
@@ -338,11 +430,11 @@ pub struct OptionLegQuote {
     pub ask_size: i32,
     pub volume: i32,
     pub open_interest: i32,
-    pub iv: f64,
-    pub delta: f64,
-    pub gamma: f64,
-    pub theta: f64,
-    pub vega: f64,
+    pub iv: Option<f64>,
+    pub delta: Option<f64>,
+    pub gamma: Option<f64>,
+    pub theta: Option<f64>,
+    pub vega: Option<f64>,
     pub itm: bool,
 }
 
@@ -359,9 +451,9 @@ pub struct OptionChainStrikeRow {
 pub struct OptionChainSnapshot {
     pub symbol: String,
     pub underlying_price: f64,
-    pub iv: f64,
-    pub hv: f64,
-    pub pcr: f64,
+    pub iv: Option<f64>,
+    pub hv: Option<f64>,
+    pub pcr: Option<f64>,
     pub expiries: Vec<OptionExpiryInfo>,
     pub selected_expiry: String,
     pub rows: Vec<OptionChainStrikeRow>,

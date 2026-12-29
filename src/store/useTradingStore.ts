@@ -7,12 +7,12 @@ import type {
   Bar,
   BarEvent,
   BrokerConfig,
-  BrokerMode,
   BrokerStatus,
   CenterView,
   Language,
   LogLevel,
   MacroTicker,
+  MarketDataMode,
   OpenOrder,
   OptionChainSnapshot,
   OptionLegQuote,
@@ -21,10 +21,13 @@ import type {
   Position,
   Quote,
   ResolvedTheme,
+  StorageInfo,
+  SymbolSearchItem,
   SystemLog,
   ThemeMode,
   TicketAssetMode,
   Timeframe,
+  TimeInForceKind,
   ToastItem,
 } from "../types/trading";
 
@@ -41,6 +44,7 @@ export function subscribeLiveBarUpdates(fn: BarSubscriber): () => void {
 interface TradingState {
   initialized: boolean;
   connecting: boolean;
+  connectionRevision: number;
   status: BrokerStatus;
   ibkrConfig: BrokerConfig;
   watchlist: string[];
@@ -70,14 +74,38 @@ interface TradingState {
   };
   themeMode: ThemeMode;
   resolvedTheme: ResolvedTheme;
-  settingsOpen: boolean;
+  defaultOrderQty: number;
+  defaultTif: TimeInForceKind;
+  defaultOutsideRth: boolean;
+  confirmBeforeOrder: boolean;
+  maxOrderNotional: number;
+  marketDataMode: MarketDataMode;
+  showMacroBar: boolean;
+  storageInfo: StorageInfo | null;
   ticketPresetPrice: number | null;
   ticketPresetSide: OrderSide | null;
   ticketPresetRevision: number;
 
-  bootstrap: () => Promise<() => void>;
+  bootstrap: (opts?: {
+    initialSymbol?: string | null;
+    isOptionsWindow?: boolean;
+  }) => Promise<() => void>;
   persistPreferences: () => void;
-  setActiveSymbol: (symbol: string) => void;
+  updatePreferences: (
+    patch: Partial<{
+      defaultOrderQty: number;
+      defaultTif: TimeInForceKind;
+      defaultOutsideRth: boolean;
+      confirmBeforeOrder: boolean;
+      maxOrderNotional: number;
+      marketDataMode: MarketDataMode;
+      showMacroBar: boolean;
+    }>
+  ) => Promise<void>;
+  resetLayoutSizes: () => void;
+  loadStorageInfo: () => Promise<void>;
+  searchSymbols: (query: string) => Promise<SymbolSearchItem[]>;
+  setActiveSymbol: (symbol: string, persist?: boolean) => void;
   setTimeframe: (tf: Timeframe) => void;
   setCenterView: (view: CenterView) => void;
   setTicketAssetMode: (mode: TicketAssetMode) => void;
@@ -90,7 +118,8 @@ interface TradingState {
   toggleIndicator: (key: "ma" | "vol") => void;
   setThemeMode: (mode: ThemeMode) => void;
   syncSystemTheme: () => void;
-  setSettingsOpen: (open: boolean) => void;
+  openSettingsWindow: () => Promise<void>;
+  openOptionsWindow: (symbol?: string) => Promise<void>;
   pushToast: (level: LogLevel, title: string, detail?: string) => void;
   dismissToast: (id: string) => void;
   clearLogs: () => void;
@@ -99,7 +128,7 @@ interface TradingState {
   loadOptionChain: (symbol?: string, expiry?: string | null) => Promise<void>;
   selectOptionContract: (leg: OptionLegQuote, openTicket?: boolean) => void;
 
-  connectBroker: (mode: BrokerMode, config?: BrokerConfig) => Promise<void>;
+  connectBroker: (config?: BrokerConfig) => Promise<void>;
   disconnectBroker: () => Promise<void>;
   addSymbol: (symbol: string) => Promise<void>;
   removeSymbol: (symbol: string) => Promise<void>;
@@ -111,29 +140,18 @@ interface TradingState {
 
 const initialThemeMode = readStoredThemeMode();
 const initialResolvedTheme = resolveTheme(initialThemeMode);
-const DEFAULT_WATCHLIST = ["NVDA", "AAPL", "SPY", "QQQ", "TSLA", "MSFT"];
 
-const FALLBACK_MACRO: MacroTicker[] = [
-  { symbol: "SPX", labelZh: "标普500", labelEn: "S&P 500", price: 5984.2, change: 40.42, changePct: 0.68, isVolatility: false, isYield: false },
-  { symbol: "SPY", labelZh: "SPY", labelEn: "SPY", price: 596.3, change: 3.85, changePct: 0.65, isVolatility: false, isYield: false },
-  { symbol: "QQQ", labelZh: "QQQ", labelEn: "QQQ", price: 514.85, change: 5.7, changePct: 1.12, isVolatility: false, isYield: false },
-  { symbol: "VIX", labelZh: "恐慌VIX", labelEn: "VIX", price: 14.32, change: -0.82, changePct: -5.4, isVolatility: true, isYield: false },
-  { symbol: "DIA", labelZh: "道指ETF", labelEn: "DIA", price: 432.18, change: 1.46, changePct: 0.34, isVolatility: false, isYield: false },
-  { symbol: "IWM", labelZh: "罗素2000", labelEn: "IWM", price: 224.9, change: -0.63, changePct: -0.28, isVolatility: false, isYield: false },
-  { symbol: "US10Y", labelZh: "美债10Y", labelEn: "US10Y", price: 4.54, change: 0.02, changePct: 0.44, isVolatility: false, isYield: true },
-];
-
-const initialAccount: AccountSummary = {
-  accountId: "U8492014",
-  netLiq: 284_619.4,
-  buyingPower: 512_840.0,
-  cash: 52_770.0,
-  maintMargin: 52_370.0,
-  excessLiquidity: 232_249.4,
-  marginRatioPct: 18.4,
-  dailyPnl: 4_218.65,
-  unrealizedPnl: 12_844.5,
-  realizedPnl: 1_218.65,
+const EMPTY_ACCOUNT: AccountSummary = {
+  accountId: "—",
+  netLiq: 0,
+  buyingPower: 0,
+  cash: 0,
+  maintMargin: 0,
+  excessLiquidity: 0,
+  marginRatioPct: 0,
+  dailyPnl: 0,
+  unrealizedPnl: 0,
+  realizedPnl: 0,
   currency: "USD",
 };
 
@@ -160,36 +178,37 @@ function readStoredLang(): Language {
 export const useTradingStore = create<TradingState>((set, get) => ({
   initialized: false,
   connecting: false,
+  connectionRevision: 0,
   status: {
     connected: false,
-    mode: "mock",
+    mode: "ibkr",
     host: "10.10.66.21",
     port: 4004,
     clientId: 101,
-    message: "正在初始化交易引擎...",
+    message: "正在连接 IBKR 网关...",
   },
   ibkrConfig: {
     host: "10.10.66.21",
     port: 4004,
     clientId: 101,
   },
-  watchlist: DEFAULT_WATCHLIST,
+  watchlist: [],
   watchlistCollapsed: false,
-  watchlistWidth: 228,
-  orderTicketWidth: 296,
-  bottomPanelHeight: 210,
-  marginCardHeight: 126,
+  watchlistWidth: 252,
+  orderTicketWidth: 324,
+  bottomPanelHeight: 236,
+  marginCardHeight: 144,
   activeSymbol: "NVDA",
   timeframe: "5m",
   centerView: "chart",
   ticketAssetMode: "stock",
   language: readStoredLang(),
   quotes: {},
-  macroTickers: FALLBACK_MACRO,
+  macroTickers: [],
   optionChain: null,
   optionChainLoading: false,
   selectedOption: null,
-  account: initialAccount,
+  account: EMPTY_ACCOUNT,
   positions: [],
   orders: [],
   logs: [],
@@ -200,7 +219,14 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   },
   themeMode: initialThemeMode,
   resolvedTheme: initialResolvedTheme,
-  settingsOpen: false,
+  defaultOrderQty: 100,
+  defaultTif: "DAY",
+  defaultOutsideRth: true,
+  confirmBeforeOrder: false,
+  maxOrderNotional: 100_000,
+  marketDataMode: "delayed_frozen",
+  showMacroBar: true,
+  storageInfo: null,
   ticketPresetPrice: null,
   ticketPresetSide: null,
   ticketPresetRevision: 0,
@@ -223,13 +249,82 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       orderTicketWidth: Math.round(s.orderTicketWidth),
       bottomPanelHeight: Math.round(s.bottomPanelHeight),
       marginCardHeight: Math.round(s.marginCardHeight),
+      defaultOrderQty: s.defaultOrderQty,
+      defaultTif: s.defaultTif,
+      defaultOutsideRth: s.defaultOutsideRth,
+      confirmBeforeOrder: s.confirmBeforeOrder,
+      maxOrderNotional: s.maxOrderNotional,
+      marketDataMode: s.marketDataMode,
+      showMacroBar: s.showMacroBar,
     };
     brokerApi.saveAppPreferences(prefs).catch(() => {
       // Non-fatal preference write failure
     });
   },
 
-  bootstrap: async () => {
+  updatePreferences: async (patch) => {
+    set((s) => ({ ...s, ...patch }));
+    if (!isTauriRuntime()) return;
+    const s = get();
+    const prefs: AppPreferences = {
+      language: s.language,
+      themeMode: s.themeMode,
+      watchlistCollapsed: s.watchlistCollapsed,
+      activeSymbol: s.activeSymbol,
+      timeframe: s.timeframe,
+      watchlistWidth: Math.round(s.watchlistWidth),
+      orderTicketWidth: Math.round(s.orderTicketWidth),
+      bottomPanelHeight: Math.round(s.bottomPanelHeight),
+      marginCardHeight: Math.round(s.marginCardHeight),
+      defaultOrderQty: s.defaultOrderQty,
+      defaultTif: s.defaultTif,
+      defaultOutsideRth: s.defaultOutsideRth,
+      confirmBeforeOrder: s.confirmBeforeOrder,
+      maxOrderNotional: s.maxOrderNotional,
+      marketDataMode: s.marketDataMode,
+      showMacroBar: s.showMacroBar,
+    };
+    try {
+      await brokerApi.saveAppPreferences(prefs);
+      void get().loadStorageInfo();
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "保存设置失败", msg);
+    }
+  },
+
+  resetLayoutSizes: () => {
+    set({
+      watchlistCollapsed: false,
+      watchlistWidth: 252,
+      orderTicketWidth: 324,
+      bottomPanelHeight: 236,
+      marginCardHeight: 144,
+    });
+    get().persistPreferences();
+  },
+
+  loadStorageInfo: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const storageInfo = await brokerApi.getStorageInfo();
+      set({ storageInfo });
+    } catch {
+      // ignore
+    }
+  },
+
+  searchSymbols: async (query) => {
+    const q = query.trim();
+    if (!q || !isTauriRuntime()) return [];
+    try {
+      return await brokerApi.searchSymbols(q);
+    } catch {
+      return [];
+    }
+  },
+
+  bootstrap: async (opts) => {
     const initialMode = readStoredThemeMode();
     const initialRes = applyThemeMode(initialMode);
     set({ themeMode: initialMode, resolvedTheme: initialRes });
@@ -249,19 +344,20 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     if (!isTauriRuntime()) {
       set((s) => ({
         initialized: true,
+        activeSymbol: opts?.initialSymbol || s.activeSymbol,
         status: {
           connected: false,
-          mode: "mock",
-          host: "browser-preview",
-          port: 4002,
+          mode: "ibkr",
+          host: "10.10.66.21",
+          port: 4004,
           clientId: 101,
-          message: "请运行 npm run tauri dev 启动本地 Rust + SQLite 桌面引擎",
+          message: "请运行 npm run tauri dev 启动本地 Rust IBKR 引擎",
         },
         logs: [
           makeLocalLog(
             "warn",
             "Runtime",
-            "当前在浏览器预览模式运行，请使用 `npm run tauri dev` 连接 Rust 后端与 SQLite 数据库。"
+            "当前在浏览器预览模式运行，请使用 `npm run tauri dev` 连接真实 IBKR 网关。"
           ),
           ...s.logs,
         ],
@@ -273,7 +369,31 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     }
 
     const detachEvents = await attachTauriEventListeners({
-      onStatus: (status) => set({ status }),
+      onStatus: (nextStatus) => {
+        const wasConnected = get().status.connected;
+        set((state) => ({
+          status: nextStatus,
+          connecting: false,
+          connectionRevision: nextStatus.connected
+            ? state.connectionRevision + 1
+            : state.connectionRevision,
+          quotes: nextStatus.connected ? state.quotes : {},
+          macroTickers: nextStatus.connected ? state.macroTickers : [],
+          optionChain: nextStatus.connected ? state.optionChain : null,
+          selectedOption: nextStatus.connected ? state.selectedOption : null,
+        }));
+
+        if (nextStatus.connected && !wasConnected) {
+          const cur = get();
+          if (cur.watchlist.length > 0) {
+            void brokerApi.subscribeQuotes(cur.watchlist);
+          }
+          void cur.refreshSnapshot();
+          if (opts?.isOptionsWindow) {
+            void cur.loadOptionChain(cur.activeSymbol, null);
+          }
+        }
+      },
       onQuote: (quote) =>
         set((state) => ({
           quotes: {
@@ -297,10 +417,43 @@ export const useTradingStore = create<TradingState>((set, get) => ({
             : [order, ...state.orders];
           return { orders: nextOrders };
         }),
+      onOrders: (orders) => set({ orders }),
       onLog: (log) =>
         set((state) => ({
           logs: [log, ...state.logs].slice(0, 300),
         })),
+      onPreferences: (prefs) => {
+        const nextTheme: ThemeMode =
+          prefs.themeMode === "light" || prefs.themeMode === "dark" || prefs.themeMode === "system"
+            ? prefs.themeMode
+            : "dark";
+        const resolvedTheme = applyThemeMode(nextTheme);
+        const nextLang: Language = prefs.language === "en" ? "en" : "zh";
+        set({
+          language: nextLang,
+          themeMode: nextTheme,
+          resolvedTheme,
+          watchlistCollapsed: prefs.watchlistCollapsed,
+          watchlistWidth: prefs.watchlistWidth || 228,
+          orderTicketWidth: prefs.orderTicketWidth || 296,
+          bottomPanelHeight: prefs.bottomPanelHeight || 210,
+          marginCardHeight: prefs.marginCardHeight || 126,
+          defaultOrderQty: prefs.defaultOrderQty || 100,
+          defaultTif: prefs.defaultTif === "GTC" ? "GTC" : "DAY",
+          defaultOutsideRth: prefs.defaultOutsideRth ?? true,
+          confirmBeforeOrder: prefs.confirmBeforeOrder ?? false,
+          maxOrderNotional: prefs.maxOrderNotional || 100_000,
+          marketDataMode: prefs.marketDataMode === "realtime" ? "realtime" : "delayed_frozen",
+          showMacroBar: prefs.showMacroBar ?? true,
+        });
+      },
+      onConfig: (ibkrConfig) => set({ ibkrConfig }),
+      onWatchlist: (watchlist) => set({ watchlist }),
+      onOptionsSymbol: (sym) => {
+        if (opts?.isOptionsWindow) {
+          get().setActiveSymbol(sym, false);
+        }
+      },
     });
 
     try {
@@ -319,13 +472,14 @@ export const useTradingStore = create<TradingState>((set, get) => ({
           : "dark";
       const resolvedTheme = applyThemeMode(prefTheme);
       const lang: Language = prefs.language === "en" ? "en" : "zh";
-      const activeSymbol = watchlist.includes(prefs.activeSymbol)
-        ? prefs.activeSymbol
-        : (watchlist[0] ?? "NVDA");
+      const activeSymbol =
+        opts?.initialSymbol?.trim().toUpperCase() ||
+        (watchlist.includes(prefs.activeSymbol) ? prefs.activeSymbol : (watchlist[0] ?? "NVDA"));
 
       set((state) => ({
         initialized: true,
         status,
+        connectionRevision: status.connected ? state.connectionRevision + 1 : state.connectionRevision,
         ibkrConfig,
         watchlist,
         watchlistCollapsed: prefs.watchlistCollapsed,
@@ -338,22 +492,34 @@ export const useTradingStore = create<TradingState>((set, get) => ({
         language: lang,
         themeMode: prefTheme,
         resolvedTheme,
+        defaultOrderQty: prefs.defaultOrderQty || 100,
+        defaultTif: prefs.defaultTif === "GTC" ? "GTC" : "DAY",
+        defaultOutsideRth: prefs.defaultOutsideRth ?? true,
+        confirmBeforeOrder: prefs.confirmBeforeOrder ?? false,
+        maxOrderNotional: prefs.maxOrderNotional || 100_000,
+        marketDataMode: prefs.marketDataMode === "realtime" ? "realtime" : "delayed_frozen",
+        showMacroBar: prefs.showMacroBar ?? true,
         account: snapshot.account,
         positions: snapshot.positions,
         orders: snapshot.openOrders,
-        macroTickers: macroTickers.length > 0 ? macroTickers : state.macroTickers,
+        macroTickers,
         logs: [
           makeLocalLog(
-            "success",
+            "info",
             "SQLite",
-            `已从本地 SQLite 加载 ${watchlist.length} 只自选股及用户偏好设置（${status.mode.toUpperCase()}）。`
+            `已加载 ${watchlist.length} 只自选股及网关配置（${ibkrConfig.host}:${ibkrConfig.port} · ID:${ibkrConfig.clientId}）。`
           ),
           ...state.logs,
         ],
       }));
 
-      await brokerApi.subscribeQuotes(watchlist);
-      void get().loadOptionChain(activeSymbol, null);
+      if (status.connected) {
+        await brokerApi.subscribeQuotes(watchlist);
+        if (opts?.isOptionsWindow) {
+          void get().loadOptionChain(activeSymbol, null);
+        }
+      }
+      void get().loadStorageInfo();
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set((state) => ({
@@ -369,12 +535,16 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     };
   },
 
-  setActiveSymbol: (symbol) => {
+  setActiveSymbol: (symbol, persist = true) => {
     const clean = symbol.trim().toUpperCase();
     if (!clean) return;
-    set({ activeSymbol: clean, selectedOption: null });
-    get().persistPreferences();
-    void get().loadOptionChain(clean, null);
+    set({ activeSymbol: clean, selectedOption: null, optionChain: null });
+    if (persist) {
+      get().persistPreferences();
+    }
+    if (get().status.connected && (!persist || get().centerView === "options")) {
+      void get().loadOptionChain(clean, null);
+    }
   },
 
   setTimeframe: (timeframe) => {
@@ -384,7 +554,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
 
   setCenterView: (centerView) => {
     set({ centerView });
-    if (centerView === "options") {
+    if (centerView === "options" && get().status.connected) {
       const s = get();
       if (!s.optionChain || s.optionChain.symbol !== s.activeSymbol) {
         void s.loadOptionChain(s.activeSymbol, null);
@@ -397,8 +567,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     if (ticketAssetMode === "option") {
       const s = get();
       if (!s.selectedOption) {
-        set({ centerView: "options" });
-        void s.loadOptionChain(s.activeSymbol, null);
+        void s.openOptionsWindow(s.activeSymbol);
       }
     }
   },
@@ -448,7 +617,40 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     set({ resolvedTheme: resolveTheme(mode) });
   },
 
-  setSettingsOpen: (settingsOpen) => set({ settingsOpen }),
+  openSettingsWindow: async () => {
+    if (!isTauriRuntime()) {
+      window.open(
+        `${window.location.origin}${window.location.pathname}?window=settings`,
+        "ibkr-settings",
+        "width=840,height=588"
+      );
+      return;
+    }
+    try {
+      await brokerApi.openChildWindow("settings");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "无法打开设置窗口", msg);
+    }
+  },
+
+  openOptionsWindow: async (symbol) => {
+    const target = (symbol ?? get().activeSymbol).trim().toUpperCase();
+    if (!isTauriRuntime()) {
+      window.open(
+        `${window.location.origin}${window.location.pathname}?window=options&symbol=${encodeURIComponent(target)}`,
+        "ibkr-options",
+        "width=1340,height=820"
+      );
+      return;
+    }
+    try {
+      await brokerApi.openChildWindow("options", target);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "无法打开期权链窗口", msg);
+    }
+  },
 
   pushToast: (level, title, detail) => {
     const id = `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
@@ -476,11 +678,10 @@ export const useTradingStore = create<TradingState>((set, get) => ({
 
   loadOptionChain: async (symbol, expiry) => {
     const targetSym = (symbol ?? get().activeSymbol).trim().toUpperCase();
-    if (!targetSym || !isTauriRuntime()) return;
+    if (!targetSym || !isTauriRuntime() || !get().status.connected) return;
     set({ optionChainLoading: true });
     try {
       const chain = await brokerApi.fetchOptionChain(targetSym, expiry ?? null);
-      // Pre-select near-OTM call if none selected for this symbol
       const currentSelected = get().selectedOption;
       let nextSelected =
         currentSelected &&
@@ -511,37 +712,46 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   },
 
   selectOptionContract: (leg, openTicket = true) => {
+    const refPx = leg.ask > 0 ? leg.ask : leg.last > 0 ? leg.last : leg.bid;
     set((state) => ({
       selectedOption: leg,
       ticketAssetMode: openTicket ? "option" : state.ticketAssetMode,
-      ticketPresetPrice: leg.ask > 0 ? leg.ask : leg.last,
+      ticketPresetPrice: refPx > 0 ? refPx : null,
       ticketPresetRevision: state.ticketPresetRevision + 1,
     }));
   },
 
-  connectBroker: async (mode, config) => {
+  connectBroker: async (config) => {
     if (!isTauriRuntime()) {
       get().pushToast("warn", "需要桌面运行环境", "请使用 `npm run tauri dev` 启动。");
       return;
     }
-    set({ connecting: true });
+    set({
+      connecting: true,
+      quotes: {},
+      macroTickers: [],
+      optionChain: null,
+      selectedOption: null,
+    });
     try {
-      const status = await brokerApi.connectBroker(mode, config);
+      const status = await brokerApi.connectBroker(config);
       const nextCfg = config ?? get().ibkrConfig;
-      set({ status, ibkrConfig: nextCfg, connecting: false });
+      set((state) => ({
+        status,
+        ibkrConfig: nextCfg,
+        connecting: false,
+        connectionRevision: state.connectionRevision + 1,
+      }));
       get().pushToast(
         "success",
-        mode === "ibkr"
-          ? `已连接 IBKR (${nextCfg.host}:${nextCfg.port})`
-          : "已切换至模拟撮合引擎",
+        `已连接 IBKR (${nextCfg.host}:${nextCfg.port})`,
         status.message
       );
       await get().refreshSnapshot();
-      void get().loadOptionChain(get().activeSymbol, null);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set({ connecting: false });
-      get().pushToast("error", `连接 ${mode.toUpperCase()} 失败`, msg);
+      get().pushToast("error", "连接 IBKR 失败", msg);
     }
   },
 
@@ -549,8 +759,17 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     if (!isTauriRuntime()) return;
     try {
       const status = await brokerApi.disconnectBroker();
-      set({ status });
-      get().pushToast("warn", "已断开经纪商连接", status.message);
+      set({
+        status,
+        quotes: {},
+        macroTickers: [],
+        optionChain: null,
+        selectedOption: null,
+        account: EMPTY_ACCOUNT,
+        positions: [],
+        orders: [],
+      });
+      get().pushToast("warn", "已断开 IBKR 网关", status.message);
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       get().pushToast("error", "断开连接失败", msg);
@@ -569,10 +788,9 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     }
     try {
       const watchlist = await brokerApi.addSymbol(clean);
-      set({ watchlist, activeSymbol: clean, selectedOption: null });
+      set({ watchlist, activeSymbol: clean, selectedOption: null, optionChain: null });
       get().persistPreferences();
-      void get().loadOptionChain(clean, null);
-      get().pushToast("info", `已添加 ${clean}`, "已保存至 SQLite 并订阅行情");
+      get().pushToast("info", `已添加 ${clean}`, "已保存至 SQLite 并订阅 IBKR 行情");
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       get().pushToast("error", "添加标的失败", msg);
@@ -600,7 +818,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   },
 
   fetchBars: async (symbol, timeframe) => {
-    if (!isTauriRuntime()) {
+    if (!isTauriRuntime() || !get().status.connected) {
       return [];
     }
     try {
@@ -608,7 +826,10 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       set((state) => ({
-        logs: [makeLocalLog("error", "ChartBars", `${symbol} (${timeframe}): ${msg}`), ...state.logs],
+        logs: [
+          makeLocalLog("error", "ChartBars", `${symbol} (${timeframe}): ${msg}`),
+          ...state.logs,
+        ],
       }));
       get().pushToast("error", `加载 ${symbol} K线失败`, msg);
       return [];
@@ -655,7 +876,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   },
 
   refreshSnapshot: async () => {
-    if (!isTauriRuntime()) return;
+    if (!isTauriRuntime() || !get().status.connected) return;
     try {
       const snapshot = await brokerApi.getAccountSnapshot();
       set({

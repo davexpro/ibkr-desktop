@@ -3,6 +3,7 @@ import {
   Minus,
   Monitor,
   Moon,
+  RefreshCw,
   Settings,
   Square,
   Sun,
@@ -24,13 +25,12 @@ export const TopBar: React.FC = () => {
   const themeMode = useTradingStore((s) => s.themeMode);
   const connectBroker = useTradingStore((s) => s.connectBroker);
   const disconnectBroker = useTradingStore((s) => s.disconnectBroker);
-  const setSettingsOpen = useTradingStore((s) => s.setSettingsOpen);
+  const openSettingsWindow = useTradingStore((s) => s.openSettingsWindow);
   const setLanguage = useTradingStore((s) => s.setLanguage);
   const setThemeMode = useTradingStore((s) => s.setThemeMode);
 
   const t = getDict(language);
   const mac = isMacOS();
-  const isMock = status.mode === "mock";
 
   const cycleTheme = () => {
     const order: ThemeMode[] = ["dark", "light", "system"];
@@ -71,12 +71,12 @@ export const TopBar: React.FC = () => {
     <header
       data-tauri-drag-region
       onDoubleClick={() => windowControls.toggleMaximize()}
-      className="flex h-12 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] py-2 select-none"
+      className="flex h-14 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] py-2.5 select-none"
     >
       {/* Left Cluster: macOS Traffic Lights + Brand + Status + Mode + Gateway + i18n + Theme */}
-      <div className="flex items-center gap-2.5 pl-3.5 min-w-0">
+      <div className="flex items-center gap-3 pl-4 min-w-0">
         {mac && (
-          <div className="flex items-center gap-2 pr-3 border-r border-[var(--border-hairline)]">
+          <div className="flex items-center gap-2 pr-3.5 border-r border-[var(--border-hairline)]">
             <button
               type="button"
               aria-label={t.closeWindow}
@@ -112,16 +112,16 @@ export const TopBar: React.FC = () => {
           <img
             src="/ibkr-obsidian-gold.svg"
             alt="IBKR Desk"
-            className="h-6 w-6 shrink-0 select-none pointer-events-none"
+            className="h-7 w-7 shrink-0 select-none pointer-events-none"
           />
-          <span className="font-semibold tracking-tight text-[13px] text-[var(--text-primary)] whitespace-nowrap">
+          <span className="font-semibold tracking-tight text-[14px] text-[var(--text-primary)] whitespace-nowrap">
             {t.appName}
           </span>
         </div>
 
         {/* Live Status Pill */}
         <div
-          className="flex items-center gap-1.5 px-2.5 h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-[5px] shrink-0"
+          className="flex items-center gap-2 px-3 h-8 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-[6px] shrink-0"
           title={status.message}
         >
           <span className="relative flex h-2 w-2">
@@ -138,57 +138,56 @@ export const TopBar: React.FC = () => {
               }`}
             />
           </span>
-          <span className="text-[11px] font-medium text-[var(--color-up)] whitespace-nowrap">
+          <span
+            className={`text-[12px] font-medium whitespace-nowrap ${
+              connecting
+                ? "text-[var(--color-gold)]"
+                : status.connected
+                  ? "text-[var(--color-up)]"
+                  : "text-[var(--color-down)]"
+            }`}
+          >
             {connecting ? t.connecting : status.connected ? t.connected : t.disconnected}
           </span>
         </div>
 
-        {/* Mode Switcher (MOCK / IBKR 4004) */}
-        <div className="flex items-center h-7 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[5px] p-0.5 shrink-0">
-          <button
-            type="button"
-            disabled={connecting}
-            onClick={() => connectBroker("mock")}
-            className={`px-2.5 h-full text-[11px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap ${
-              isMock && status.connected
-                ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {t.mockMode}
-          </button>
-          <button
-            type="button"
-            disabled={connecting}
-            onClick={() => connectBroker("ibkr", ibkrConfig)}
-            className={`px-2.5 h-full text-[11px] font-semibold font-num transition-colors cursor-pointer rounded-[4px] whitespace-nowrap ${
-              !isMock && status.connected
-                ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-            }`}
-          >
-            {t.ibkrMode} {ibkrConfig.port}
-          </button>
-        </div>
-
-        {/* Gateway Config Trigger */}
+        {/* Direct IBKR Connect / Reconnect Button (Zero Mock Mode) */}
         <button
           type="button"
-          onClick={() => setSettingsOpen(true)}
+          disabled={connecting}
+          onClick={() => void connectBroker(ibkrConfig)}
+          className={`flex items-center gap-1.5 px-3.5 h-8 text-[12px] font-semibold font-num transition-colors cursor-pointer rounded-[6px] border shrink-0 whitespace-nowrap disabled:opacity-50 ${
+            status.connected
+              ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)] hover:brightness-110"
+              : "border-[var(--color-gold)] bg-[var(--color-gold)] text-[var(--color-gold-ink)] hover:brightness-110"
+          }`}
+        >
+          <RefreshCw className={`h-3.5 w-3.5 ${connecting ? "animate-spin" : ""}`} />
+          <span>
+            {status.connected
+              ? `${t.ibkrMode} ${ibkrConfig.port}`
+              : `${t.connectIbkr} ${ibkrConfig.port}`}
+          </span>
+        </button>
+
+        {/* Gateway Config Trigger (opens standalone Settings Window) */}
+        <button
+          type="button"
+          onClick={() => void openSettingsWindow()}
           title={t.gatewayTitle}
-          className="hidden xl:flex items-center gap-1.5 px-2.5 h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer rounded-[5px] shrink-0"
+          className="hidden xl:flex items-center gap-2 px-3.5 h-8 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer rounded-[6px] shrink-0"
         >
           <Settings className="h-3.5 w-3.5 text-[var(--color-gold)]" />
-          <span className="font-num text-[11px] whitespace-nowrap">
+          <span className="font-num text-[12px] whitespace-nowrap">
             {ibkrConfig.host}:{ibkrConfig.port} · ID:{ibkrConfig.clientId}
           </span>
         </button>
 
         <button
           type="button"
-          onClick={() => setSettingsOpen(true)}
+          onClick={() => void openSettingsWindow()}
           title={t.gatewayTitle}
-          className="flex xl:hidden h-7 w-7 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[5px] shrink-0"
+          className="flex xl:hidden h-8 w-8 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[6px] shrink-0"
         >
           <Settings className="h-3.5 w-3.5 text-[var(--color-gold)]" />
         </button>
@@ -198,7 +197,7 @@ export const TopBar: React.FC = () => {
             type="button"
             onClick={() => disconnectBroker()}
             title={t.disconnectTip}
-            className="flex h-7 w-7 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--color-down)] hover:border-[var(--color-down)]/50 transition-colors cursor-pointer rounded-[5px] shrink-0"
+            className="flex h-8 w-8 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--color-down)] hover:border-[var(--color-down)]/50 transition-colors cursor-pointer rounded-[6px] shrink-0"
           >
             <Unplug className="h-3.5 w-3.5" />
           </button>
@@ -206,14 +205,14 @@ export const TopBar: React.FC = () => {
 
         {/* 中 / EN Language Switcher */}
         <div
-          className="flex items-center h-7 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[5px] p-0.5 shrink-0"
+          className="flex items-center h-8 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[6px] p-0.5 shrink-0"
           role="group"
           aria-label="Language"
         >
           <button
             type="button"
             onClick={() => setLanguage("zh")}
-            className={`px-2 h-full text-[11px] font-bold transition-colors cursor-pointer rounded-[4px] ${
+            className={`px-2.5 h-full text-[12px] font-bold transition-colors cursor-pointer rounded-[4px] ${
               language === "zh"
                 ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -224,7 +223,7 @@ export const TopBar: React.FC = () => {
           <button
             type="button"
             onClick={() => setLanguage("en")}
-            className={`px-2 h-full font-num text-[10px] font-bold transition-colors cursor-pointer rounded-[4px] ${
+            className={`px-2.5 h-full font-num text-[11px] font-bold transition-colors cursor-pointer rounded-[4px] ${
               language === "en"
                 ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -239,10 +238,10 @@ export const TopBar: React.FC = () => {
           type="button"
           onClick={cycleTheme}
           title={`${t.themeDark} / ${t.themeLight} / ${t.themeSystem}`}
-          className="flex items-center gap-1.5 px-2.5 h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer rounded-[5px] shrink-0"
+          className="flex items-center gap-1.5 px-3 h-8 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)] transition-colors cursor-pointer rounded-[6px] shrink-0"
         >
           {themeIcon}
-          <span className="text-[11px] whitespace-nowrap">{themeLabel}</span>
+          <span className="text-[12px] whitespace-nowrap">{themeLabel}</span>
         </button>
       </div>
 
@@ -251,7 +250,7 @@ export const TopBar: React.FC = () => {
 
       {/* Right Cluster: Account KPI Strip + Frameless Window Controls (Win/Linux top-right) */}
       <div className="flex items-center shrink-0">
-        <div className="flex items-center gap-4 px-4">
+        <div className="flex items-center gap-5 px-5">
           <MetricCell label={t.netLiq} value={formatCurrency(account.netLiq)} />
           <MetricCell label={t.buyingPower} value={formatCurrency(account.buyingPower)} />
           <MetricCell
@@ -268,13 +267,13 @@ export const TopBar: React.FC = () => {
         </div>
 
         {!mac && (
-          <div className="flex items-center h-12 border-l border-[var(--border-hairline)]">
+          <div className="flex items-center h-14 border-l border-[var(--border-hairline)]">
             <button
               type="button"
               aria-label={t.minimize}
               title={t.minimize}
               onClick={() => windowControls.minimize()}
-              className="flex h-12 w-11 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              className="flex h-14 w-12 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Minus className="h-3.5 w-3.5" />
             </button>
@@ -283,7 +282,7 @@ export const TopBar: React.FC = () => {
               aria-label={t.maximize}
               title={t.maximize}
               onClick={() => windowControls.toggleMaximize()}
-              className="flex h-12 w-11 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
+              className="flex h-14 w-12 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] transition-colors cursor-pointer"
             >
               <Square className="h-3 w-3" />
             </button>
@@ -292,7 +291,7 @@ export const TopBar: React.FC = () => {
               aria-label={t.closeWindow}
               title={t.closeWindow}
               onClick={() => windowControls.close()}
-              className="flex h-12 w-11 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--color-down)] hover:text-white transition-colors cursor-pointer"
+              className="flex h-14 w-12 items-center justify-center text-[var(--text-secondary)] hover:bg-[var(--color-down)] hover:text-white transition-colors cursor-pointer"
             >
               <X className="h-3.5 w-3.5" />
             </button>
@@ -316,8 +315,8 @@ const MetricCell: React.FC<MetricCellProps> = ({
   valueClass = "text-[var(--text-primary)]",
   className = "flex",
 }) => (
-  <div className={`${className} items-baseline gap-1.5 whitespace-nowrap`}>
+  <div className={`${className} items-baseline gap-2 whitespace-nowrap`}>
     <span className="text-[11px] text-[var(--text-muted)]">{label}</span>
-    <span className={`font-num text-[12px] font-semibold ${valueClass}`}>{value}</span>
+    <span className={`font-num text-[13px] font-semibold ${valueClass}`}>{value}</span>
   </div>
 );

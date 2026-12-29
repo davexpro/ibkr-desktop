@@ -1,8 +1,8 @@
 {
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
-  "description": "Capability for the frameless main trading terminal window",
-  "windows": ["main"],
+  "description": "Capability for the frameless main terminal, settings, and options chain windows",
+  "windows": ["main", "settings", "options"],
   "permissions": [
     "core:default",
     "core:window:allow-minimize",

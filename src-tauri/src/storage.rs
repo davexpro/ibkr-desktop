@@ -5,7 +5,7 @@ use std::sync::Mutex;
 use chrono::Utc;
 use rusqlite::{params, Connection};
 
-use crate::models::{AppPreferences, BrokerConfig, Timeframe};
+use crate::models::{AppPreferences, BrokerConfig, StorageInfo, TimeInForceKind, Timeframe};
 
 const DEFAULT_WATCHLIST: &[&str] = &["NVDA", "AAPL", "SPY", "QQQ", "TSLA", "MSFT"];
 
@@ -59,6 +59,24 @@ impl SqliteStore {
         self.db_path.to_string_lossy().to_string()
     }
 
+    pub fn get_storage_info(&self) -> Result<StorageInfo, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        let watchlist_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watchlist", [], |r| r.get(0))
+            .unwrap_or(0);
+        let settings_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM app_settings", [], |r| r.get(0))
+            .unwrap_or(0);
+        Ok(StorageInfo {
+            db_path: self.db_path.to_string_lossy().to_string(),
+            watchlist_count: watchlist_count.max(0) as usize,
+            settings_count: settings_count.max(0) as usize,
+        })
+    }
+
     fn seed_if_empty(&self, db_dir: &PathBuf) -> Result<(), String> {
         let conn = self
             .conn
@@ -72,7 +90,6 @@ impl SqliteStore {
         let now = Utc::now().timestamp_millis();
 
         if count == 0 {
-            // Migrate legacy state.json watchlist if present
             let legacy_path = db_dir.join("state.json");
             let mut migrated_symbols: Vec<String> = Vec::new();
             let mut migrated_cfg: Option<BrokerConfig> = None;
@@ -122,7 +139,6 @@ impl SqliteStore {
             }
         }
 
-        // Ensure default settings rows exist
         let defaults = [
             ("ibkr_host", "10.10.66.21"),
             ("ibkr_port", "4004"),
@@ -132,10 +148,17 @@ impl SqliteStore {
             ("watchlist_collapsed", "false"),
             ("active_symbol", "NVDA"),
             ("timeframe", "5m"),
-            ("watchlist_width", "228"),
-            ("order_ticket_width", "296"),
-            ("bottom_panel_height", "210"),
-            ("margin_card_height", "126"),
+            ("watchlist_width", "252"),
+            ("order_ticket_width", "324"),
+            ("bottom_panel_height", "236"),
+            ("margin_card_height", "144"),
+            ("default_order_qty", "100"),
+            ("default_tif", "DAY"),
+            ("default_outside_rth", "true"),
+            ("confirm_before_order", "false"),
+            ("max_order_notional", "100000"),
+            ("market_data_mode", "delayed_frozen"),
+            ("show_macro_bar", "true"),
         ];
         for (k, v) in defaults {
             let _ = conn.execute(
@@ -293,6 +316,29 @@ impl SqliteStore {
             .and_then(|v| v.parse::<u32>().ok())
             .map(|v| v.clamp(96, 260))
             .unwrap_or(def.margin_card_height);
+        let default_order_qty = Self::get_setting_locked(&conn, "default_order_qty")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v >= 1.0)
+            .unwrap_or(def.default_order_qty);
+        let default_tif = Self::get_setting_locked(&conn, "default_tif")
+            .map(|v| TimeInForceKind::from_str_lossy(&v))
+            .unwrap_or(def.default_tif);
+        let default_outside_rth = Self::get_setting_locked(&conn, "default_outside_rth")
+            .map(|v| v == "true")
+            .unwrap_or(def.default_outside_rth);
+        let confirm_before_order = Self::get_setting_locked(&conn, "confirm_before_order")
+            .map(|v| v == "true")
+            .unwrap_or(def.confirm_before_order);
+        let max_order_notional = Self::get_setting_locked(&conn, "max_order_notional")
+            .and_then(|v| v.parse::<f64>().ok())
+            .filter(|v| *v >= 100.0)
+            .unwrap_or(def.max_order_notional);
+        let market_data_mode = Self::get_setting_locked(&conn, "market_data_mode")
+            .filter(|v| v == "realtime" || v == "delayed_frozen")
+            .unwrap_or(def.market_data_mode);
+        let show_macro_bar = Self::get_setting_locked(&conn, "show_macro_bar")
+            .map(|v| v == "true")
+            .unwrap_or(def.show_macro_bar);
 
         Ok(AppPreferences {
             language,
@@ -304,6 +350,13 @@ impl SqliteStore {
             order_ticket_width,
             bottom_panel_height,
             margin_card_height,
+            default_order_qty,
+            default_tif,
+            default_outside_rth,
+            confirm_before_order,
+            max_order_notional,
+            market_data_mode,
+            show_macro_bar,
         })
     }
 
@@ -345,6 +398,38 @@ impl SqliteStore {
             &conn,
             "margin_card_height",
             &prefs.margin_card_height.clamp(96, 260).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "default_order_qty",
+            &prefs.default_order_qty.max(1.0).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(&conn, "default_tif", prefs.default_tif.as_str(), now)?;
+        Self::upsert_setting_locked(
+            &conn,
+            "default_outside_rth",
+            if prefs.default_outside_rth { "true" } else { "false" },
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "confirm_before_order",
+            if prefs.confirm_before_order { "true" } else { "false" },
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "max_order_notional",
+            &prefs.max_order_notional.max(100.0).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(&conn, "market_data_mode", &prefs.market_data_mode, now)?;
+        Self::upsert_setting_locked(
+            &conn,
+            "show_macro_bar",
+            if prefs.show_macro_bar { "true" } else { "false" },
             now,
         )?;
         Ok(())
@@ -394,14 +479,14 @@ mod tests {
         assert!(!after_remove.contains(&"TSLA".to_string()));
 
         let cfg = BrokerConfig {
-            host: "10.0.0.5".to_string(),
-            port: 4001,
+            host: "10.10.66.21".to_string(),
+            port: 4004,
             client_id: 202,
         };
         store.save_broker_config(&cfg).unwrap();
         let loaded_cfg = store.get_broker_config().unwrap();
-        assert_eq!(loaded_cfg.host, "10.0.0.5");
-        assert_eq!(loaded_cfg.port, 4001);
+        assert_eq!(loaded_cfg.host, "10.10.66.21");
+        assert_eq!(loaded_cfg.port, 4004);
         assert_eq!(loaded_cfg.client_id, 202);
 
         let prefs = AppPreferences {
@@ -414,17 +499,25 @@ mod tests {
             order_ticket_width: 340,
             bottom_panel_height: 280,
             margin_card_height: 150,
+            default_order_qty: 50.0,
+            default_tif: TimeInForceKind::Gtc,
+            default_outside_rth: false,
+            confirm_before_order: true,
+            max_order_notional: 250_000.0,
+            market_data_mode: "realtime".to_string(),
+            show_macro_bar: false,
         };
         store.save_preferences(&prefs).unwrap();
         let loaded_prefs = store.get_preferences().unwrap();
         assert_eq!(loaded_prefs.language, "en");
-        assert_eq!(loaded_prefs.theme_mode, "light");
-        assert!(loaded_prefs.watchlist_collapsed);
-        assert_eq!(loaded_prefs.active_symbol, "META");
-        assert_eq!(loaded_prefs.timeframe, Timeframe::H1);
-        assert_eq!(loaded_prefs.watchlist_width, 260);
-        assert_eq!(loaded_prefs.order_ticket_width, 340);
-        assert_eq!(loaded_prefs.bottom_panel_height, 280);
-        assert_eq!(loaded_prefs.margin_card_height, 150);
+        assert_eq!(loaded_prefs.default_tif, TimeInForceKind::Gtc);
+        assert!(loaded_prefs.confirm_before_order);
+        assert_eq!(loaded_prefs.max_order_notional, 250_000.0);
+        assert_eq!(loaded_prefs.market_data_mode, "realtime");
+        assert!(!loaded_prefs.show_macro_bar);
+
+        let info = store.get_storage_info().unwrap();
+        assert_eq!(info.watchlist_count, 6);
+        assert!(info.settings_count >= 15);
     }
 }

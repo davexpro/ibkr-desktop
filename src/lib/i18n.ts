@@ -34,7 +34,8 @@ const ZH = {
   connected: "已连接",
   connecting: "连接中...",
   disconnected: "未连接",
-  mockMode: "模拟盘",
+  connectIbkr: "连接 IBKR",
+  reconnectIbkr: "重连 IBKR",
   ibkrMode: "IBKR",
   disconnectTip: "断开连接",
   themeDark: "暗黑",
@@ -61,6 +62,9 @@ const ZH = {
   sessionRth: "美股常规盘",
 
   usEquity: "美股",
+  usFuture: "期货",
+  usIndex: "指数",
+  futureUnit: "手",
   prevClose: "昨收",
   dayHigh: "最高",
   dayLow: "最低",
@@ -173,19 +177,90 @@ const ZH = {
 
   // Footer
   footerStableIbkr: (port: number) => `IBKR ${port} 连接稳定`,
-  footerStableMock: "模拟引擎连接稳定",
-  footerOffline: "连接已断开",
+  footerWaitingMacro: "等待 IBKR 实时/延迟指数与 ETF 行情推送...",
+  footerOffline: "IBKR 未连接",
+  chartOfflineTitle: "未连接 IBKR 网关",
+  chartOfflineDesc: "已移除本地 Mock 模拟数据，所有行情、K 线、持仓与下单均直连真实 IBKR Gateway。",
+  openGatewaySettings: "网关设置",
 
-  // Gateway Modal
-  gatewayTitle: "IB Gateway / TWS 连接配置（SQLite 持久化）",
+  // Gateway & System Settings Modal
+  gatewayTitle: "系统设置 · IBKR 桌面终端",
+  settingsSubtitle: "连接网关、行情订阅、风控限额与 SQLite 偏好配置",
+  tabGateway: "网关连接",
+  tabMarketData: "行情与订阅",
+  tabTradingRisk: "交易与风控",
+  tabAppearance: "界面与语言",
+  tabStorage: "SQLite 存储",
   hostLabel: "主机地址 Host",
   portLabel: "端口 Port",
   clientIdLabel: "客户端 ID",
+  gatewayPresetsLabel: "常用网关预设",
+  gatewayStatusCard: "实时连接状态",
   gatewayHint:
-    "连接本地 IB Gateway Docker 时，请确认端口 4002（模拟盘）或 4001（实盘）已映射到宿主机并勾选 Enable ActiveX and Socket Clients。所有配置与自选股自动保存至本地 SQLite 数据库。",
-  switchToMock: "切回模拟盘",
+    "连接 IB Gateway / TWS 时，请确认已开启 Enable ActiveX and Socket Clients。常用端口：4004/4002（模拟盘）、4001（实盘）、7497（TWS 模拟）。",
+  disconnectBtn: "断开连接",
   cancel: "取消",
   saveAndConnect: "保存并连接 IBKR",
+  savePreferencesBtn: "保存设置",
+  settingsSavedToast: "系统设置已保存至 SQLite",
+
+  // Market Data Settings
+  marketDataModeLabel: "IBKR 行情数据通道",
+  delayedFrozenTitle: "延迟 / 冻结行情（推荐模拟盘）",
+  delayedFrozenDesc:
+    "使用 MarketDataType::DelayedFrozen，无付费美股实时包也可稳定获取买卖盘口、延迟成交与 K 线。",
+  realtimeTitle: "实时 Level-1 行情（Live）",
+  realtimeDesc: "使用 MarketDataType::Realtime，适用于已开通 IBKR 美股实时行情订阅的账户。",
+  activeSubscriptionsLabel: "当前行情通道订阅数",
+  subscriptionLimitNote: "自动控制在 IBKR 100 条并发上限内（预留 26 条用于宏观栏与期权链）",
+  showMacroBarLabel: "显示底部宏观指数滚动条（SPX / SPY / QQQ / VIX）",
+
+  // Trading & Risk Settings
+  defaultOrderQtyLabel: "正股默认委托数量（股）",
+  defaultTifLabel: "默认订单有效期 (TIF)",
+  defaultOutsideRthLabel: "正股默认开启盘前盘后交易 (Outside RTH)",
+  confirmBeforeOrderLabel: "下单前二次确认弹窗（防误操作）",
+  maxOrderNotionalLabel: "单笔风控金额上限 (USD)",
+  maxOrderNotionalDesc:
+    "当委托预估金额超过此阈值时，Rust 后端风控引擎将自动拦截拒单。",
+  riskCapExceeded: (limit: string) => `超出单笔风控上限 ${limit}`,
+
+  // Appearance Settings
+  languageLabel: "界面语言",
+  themeLabel: "主题模式",
+  layoutResetLabel: "面板拖拽尺寸重置",
+  layoutResetDesc: "将自选股宽度、下单面板宽度、底部栏与保证金卡片高度恢复为默认比例。",
+  resetLayoutBtn: "恢复默认布局",
+  layoutResetDone: "面板布局已重置为默认尺寸",
+
+  // Storage Settings
+  sqlitePathLabel: "SQLite 数据库路径",
+  sqliteWatchlistCount: "已保存自选股数量",
+  sqliteSettingsCount: "已持久化配置项",
+  sqliteNote:
+    "所有自选股列表、连接配置、面板尺寸及风控参数均通过 rusqlite 实时持久化至本地单文件数据库。",
+
+  // Order Enhancements & Search
+  tifLabel: "有效期",
+  tifDay: "当日有效 (DAY)",
+  tifGtc: "撤单前有效 (GTC)",
+  mktOutsideRthNote: "市价单仅限常规时段（IBKR 规则）",
+  confirmOrderTitle: "确认提交委托",
+  confirmOrderSubmit: "确认下单",
+  confirmOrderBack: "返回修改",
+  searchLoading: "正在检索 IBKR 合约...",
+  searchNoResult: "未找到匹配代码，按回车可直接添加",
+  searchAddDirect: "直接添加并订阅",
+
+  // Popup Options Chain Modal
+  optionsModalTitle: "期权链 · T 型报价与买卖",
+  optionsModalPopout: "弹出期权链",
+  optionsModalInline: "内嵌视图",
+  optionTicketHeader: "期权极速买卖",
+  breakevenLabel: "盈亏平衡价",
+  maxLossLabel: "最大权利金成本",
+  underlyingQuickSwitch: "切换标的",
+  optionSearchNoContract: "请点击左侧 T 型报价表中的任意看涨/看跌合约",
 };
 
 const EN: typeof ZH = {
@@ -193,7 +268,8 @@ const EN: typeof ZH = {
   connected: "Connected",
   connecting: "Connecting...",
   disconnected: "Offline",
-  mockMode: "MOCK",
+  connectIbkr: "Connect IBKR",
+  reconnectIbkr: "Reconnect",
   ibkrMode: "IBKR",
   disconnectTip: "Disconnect",
   themeDark: "Dark",
@@ -220,6 +296,9 @@ const EN: typeof ZH = {
   sessionRth: "US Regular",
 
   usEquity: "US Equity",
+  usFuture: "Future",
+  usIndex: "Index",
+  futureUnit: "ct",
   prevClose: "Prev Close",
   dayHigh: "High",
   dayLow: "Low",
@@ -328,18 +407,86 @@ const EN: typeof ZH = {
   noLogs: "No logs yet.",
 
   footerStableIbkr: (port: number) => `IBKR ${port} Stable`,
-  footerStableMock: "Mock Engine Stable",
-  footerOffline: "Disconnected",
+  footerWaitingMacro: "Waiting for IBKR index & ETF market data...",
+  footerOffline: "IBKR Disconnected",
+  chartOfflineTitle: "IBKR Gateway Disconnected",
+  chartOfflineDesc: "Mock data has been removed. All quotes, candles, positions, and orders connect directly to IBKR Gateway.",
+  openGatewaySettings: "Gateway Settings",
 
-  gatewayTitle: "IB Gateway / TWS Settings (SQLite Persisted)",
+  gatewayTitle: "System Settings · IBKR Desk",
+  settingsSubtitle: "Gateway connection, market data feed, risk limits, and SQLite preferences",
+  tabGateway: "Gateway",
+  tabMarketData: "Market Data",
+  tabTradingRisk: "Trading & Risk",
+  tabAppearance: "Appearance",
+  tabStorage: "SQLite Storage",
   hostLabel: "Host",
   portLabel: "Port",
   clientIdLabel: "Client ID",
+  gatewayPresetsLabel: "Quick Presets",
+  gatewayStatusCard: "Live Connection Status",
   gatewayHint:
-    "For local IB Gateway Docker, ensure port 4002 (Paper) or 4001 (Live) is exposed and Enable ActiveX and Socket Clients is checked. Watchlist & preferences are saved in SQLite.",
-  switchToMock: "Switch to MOCK",
+    "For IB Gateway / TWS, ensure Enable ActiveX and Socket Clients is checked. Common ports: 4004/4002 (Paper), 4001 (Live), 7497 (TWS Paper).",
+  disconnectBtn: "Disconnect",
   cancel: "Cancel",
   saveAndConnect: "Save & Connect IBKR",
+  savePreferencesBtn: "Save Preferences",
+  settingsSavedToast: "Preferences saved to SQLite",
+
+  marketDataModeLabel: "IBKR Market Data Feed Mode",
+  delayedFrozenTitle: "Delayed / Frozen (Paper Recommended)",
+  delayedFrozenDesc:
+    "Uses MarketDataType::DelayedFrozen so Paper accounts stream Bid/Ask, Last, and bars without paid market data subscriptions.",
+  realtimeTitle: "Real-Time Level-1 (Live)",
+  realtimeDesc:
+    "Uses MarketDataType::Realtime for accounts with active US equity real-time market data packs.",
+  activeSubscriptionsLabel: "Active Market Data Lines",
+  subscriptionLimitNote:
+    "Automatically capped well below IBKR's 100-line concurrent limit (headroom reserved for macro & options).",
+  showMacroBarLabel: "Show Bottom Macro Ticker Bar (SPX / SPY / QQQ / VIX)",
+
+  defaultOrderQtyLabel: "Default Equity Order Qty (Shares)",
+  defaultTifLabel: "Default Time-In-Force (TIF)",
+  defaultOutsideRthLabel: "Enable Outside RTH by Default (Equities)",
+  confirmBeforeOrderLabel: "Require Confirmation Before Submitting Orders",
+  maxOrderNotionalLabel: "Max Single-Order Notional Cap (USD)",
+  maxOrderNotionalDesc:
+    "Orders exceeding this estimated notional are blocked by the Rust backend RiskGuard before reaching IBKR.",
+  riskCapExceeded: (limit: string) => `Exceeds risk cap ${limit}`,
+
+  languageLabel: "Interface Language",
+  themeLabel: "Color Theme",
+  layoutResetLabel: "Reset Resizable Panel Sizes",
+  layoutResetDesc:
+    "Restore Watchlist, Order Ticket, Bottom Panel, and Margin card dimensions to defaults.",
+  resetLayoutBtn: "Reset Layout",
+  layoutResetDone: "Panel sizes reset to default",
+
+  sqlitePathLabel: "SQLite Database Path",
+  sqliteWatchlistCount: "Saved Watchlist Symbols",
+  sqliteSettingsCount: "Persisted Settings Keys",
+  sqliteNote:
+    "All watchlist tickers, gateway config, panel dimensions, and risk limits are persisted locally via rusqlite.",
+
+  tifLabel: "TIF",
+  tifDay: "DAY",
+  tifGtc: "GTC",
+  mktOutsideRthNote: "Market orders run in RTH only (IBKR rule)",
+  confirmOrderTitle: "Confirm Order Submission",
+  confirmOrderSubmit: "Confirm & Send",
+  confirmOrderBack: "Go Back",
+  searchLoading: "Searching IBKR contracts...",
+  searchNoResult: "No matches found — press Enter to add directly",
+  searchAddDirect: "Add & subscribe",
+
+  optionsModalTitle: "Options Chain · T-Quote & Trading",
+  optionsModalPopout: "Popup Chain",
+  optionsModalInline: "Inline View",
+  optionTicketHeader: "Option Order Ticket",
+  breakevenLabel: "Breakeven",
+  maxLossLabel: "Est. Debit / Credit",
+  underlyingQuickSwitch: "Underlying",
+  optionSearchNoContract: "Click any Call or Put row in the T-quote table on the left",
 };
 
 export type Dict = typeof ZH;

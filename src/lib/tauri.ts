@@ -8,7 +8,6 @@ import type {
   Bar,
   BarEvent,
   BrokerConfig,
-  BrokerMode,
   BrokerStatus,
   MacroTicker,
   OpenOrder,
@@ -16,6 +15,8 @@ import type {
   OrderRequest,
   Position,
   Quote,
+  StorageInfo,
+  SymbolSearchItem,
   SystemLog,
   Timeframe,
 } from "../types/trading";
@@ -28,8 +29,27 @@ export const TAURI_EVENTS = {
   ACCOUNT_UPDATE: "account:update",
   POSITION_UPDATE: "position:update",
   ORDER_UPDATE: "order:update",
+  ORDERS_SNAPSHOT: "orders:snapshot",
   SYSTEM_LOG: "system:log",
+  PREFERENCES_UPDATE: "app:preferences",
+  CONFIG_UPDATE: "app:config",
+  WATCHLIST_UPDATE: "app:watchlist",
+  OPTIONS_SYMBOL: "options:select-symbol",
 } as const;
+
+export type AppWindowKind = "main" | "settings" | "options";
+
+export function getWindowLaunchParams(): { kind: AppWindowKind; symbol: string | null } {
+  if (typeof window === "undefined") {
+    return { kind: "main", symbol: null };
+  }
+  const params = new URLSearchParams(window.location.search);
+  const rawKind = params.get("window");
+  const kind: AppWindowKind =
+    rawKind === "settings" || rawKind === "options" ? rawKind : "main";
+  const rawSym = params.get("symbol")?.trim().toUpperCase() || null;
+  return { kind, symbol: rawSym };
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -72,8 +92,8 @@ export const windowControls = {
 };
 
 export const brokerApi = {
-  connectBroker(mode: BrokerMode, config?: BrokerConfig): Promise<BrokerStatus> {
-    return invoke<BrokerStatus>("connect_broker", { mode, config: config ?? null });
+  connectBroker(config?: BrokerConfig): Promise<BrokerStatus> {
+    return invoke<BrokerStatus>("connect_broker", { config: config ?? null });
   },
   disconnectBroker(): Promise<BrokerStatus> {
     return invoke<BrokerStatus>("disconnect_broker");
@@ -90,6 +110,12 @@ export const brokerApi = {
   saveAppPreferences(prefs: AppPreferences): Promise<void> {
     return invoke<void>("save_app_preferences", { prefs });
   },
+  openChildWindow(kind: "settings" | "options", symbol?: string | null): Promise<void> {
+    return invoke<void>("open_child_window", { kind, symbol: symbol ?? null });
+  },
+  getStorageInfo(): Promise<StorageInfo> {
+    return invoke<StorageInfo>("get_storage_info");
+  },
   getWatchlist(): Promise<string[]> {
     return invoke<string[]>("get_watchlist");
   },
@@ -98,6 +124,9 @@ export const brokerApi = {
   },
   removeSymbol(symbol: string): Promise<string[]> {
     return invoke<string[]>("remove_symbol", { symbol });
+  },
+  searchSymbols(query: string): Promise<SymbolSearchItem[]> {
+    return invoke<SymbolSearchItem[]>("search_symbols", { query });
   },
   subscribeQuotes(symbols: string[]): Promise<void> {
     return invoke<void>("subscribe_quotes", { symbols });
@@ -133,7 +162,12 @@ export interface StreamHandlers {
   onAccount: (account: AccountSummary) => void;
   onPositions: (positions: Position[]) => void;
   onOrder: (order: OpenOrder) => void;
+  onOrders?: (orders: OpenOrder[]) => void;
   onLog: (log: SystemLog) => void;
+  onPreferences?: (prefs: AppPreferences) => void;
+  onConfig?: (config: BrokerConfig) => void;
+  onWatchlist?: (symbols: string[]) => void;
+  onOptionsSymbol?: (symbol: string) => void;
 }
 
 export async function attachTauriEventListeners(handlers: StreamHandlers): Promise<() => void> {
@@ -149,7 +183,14 @@ export async function attachTauriEventListeners(handlers: StreamHandlers): Promi
     listen<AccountSummary>(TAURI_EVENTS.ACCOUNT_UPDATE, (e) => handlers.onAccount(e.payload)),
     listen<Position[]>(TAURI_EVENTS.POSITION_UPDATE, (e) => handlers.onPositions(e.payload)),
     listen<OpenOrder>(TAURI_EVENTS.ORDER_UPDATE, (e) => handlers.onOrder(e.payload)),
+    listen<OpenOrder[]>(TAURI_EVENTS.ORDERS_SNAPSHOT, (e) => handlers.onOrders?.(e.payload)),
     listen<SystemLog>(TAURI_EVENTS.SYSTEM_LOG, (e) => handlers.onLog(e.payload)),
+    listen<AppPreferences>(TAURI_EVENTS.PREFERENCES_UPDATE, (e) =>
+      handlers.onPreferences?.(e.payload)
+    ),
+    listen<BrokerConfig>(TAURI_EVENTS.CONFIG_UPDATE, (e) => handlers.onConfig?.(e.payload)),
+    listen<string[]>(TAURI_EVENTS.WATCHLIST_UPDATE, (e) => handlers.onWatchlist?.(e.payload)),
+    listen<string>(TAURI_EVENTS.OPTIONS_SYMBOL, (e) => handlers.onOptionsSymbol?.(e.payload)),
   ]);
 
   return () => {
