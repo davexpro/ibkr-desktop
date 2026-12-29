@@ -1,0 +1,430 @@
+use std::fs;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+use chrono::Utc;
+use rusqlite::{params, Connection};
+
+use crate::models::{AppPreferences, BrokerConfig, Timeframe};
+
+const DEFAULT_WATCHLIST: &[&str] = &["NVDA", "AAPL", "SPY", "QQQ", "TSLA", "MSFT"];
+
+pub struct SqliteStore {
+    conn: Mutex<Connection>,
+    db_path: PathBuf,
+}
+
+impl SqliteStore {
+    pub fn open_default() -> Result<Self, String> {
+        let db_dir = dirs::config_dir()
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("ibkr-desktop");
+        fs::create_dir_all(&db_dir)
+            .map_err(|e| format!("Failed creating SQLite config directory: {}", e))?;
+
+        let db_path = db_dir.join("ibkr_desktop.db");
+        let conn = Connection::open(&db_path)
+            .map_err(|e| format!("Failed opening SQLite database {:?}: {}", db_path, e))?;
+
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+
+            CREATE TABLE IF NOT EXISTS watchlist (
+                symbol TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .map_err(|e| format!("Failed initializing SQLite schema: {}", e))?;
+
+        let store = Self {
+            conn: Mutex::new(conn),
+            db_path,
+        };
+        store.seed_if_empty(&db_dir)?;
+        Ok(store)
+    }
+
+    pub fn db_path_display(&self) -> String {
+        self.db_path.to_string_lossy().to_string()
+    }
+
+    fn seed_if_empty(&self, db_dir: &PathBuf) -> Result<(), String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM watchlist", [], |row| row.get(0))
+            .map_err(|e| format!("SQLite query failed: {}", e))?;
+
+        let now = Utc::now().timestamp_millis();
+
+        if count == 0 {
+            // Migrate legacy state.json watchlist if present
+            let legacy_path = db_dir.join("state.json");
+            let mut migrated_symbols: Vec<String> = Vec::new();
+            let mut migrated_cfg: Option<BrokerConfig> = None;
+
+            if let Ok(raw) = fs::read_to_string(&legacy_path) {
+                if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw) {
+                    if let Some(arr) = val.get("watchlist").and_then(|v| v.as_array()) {
+                        for item in arr {
+                            if let Some(s) = item.as_str() {
+                                let clean = s.trim().to_uppercase();
+                                if !clean.is_empty() && !migrated_symbols.contains(&clean) {
+                                    migrated_symbols.push(clean);
+                                }
+                            }
+                        }
+                    }
+                    if let Some(cfg_val) = val.get("ibkrConfig") {
+                        if let Ok(cfg) = serde_json::from_value::<BrokerConfig>(cfg_val.clone()) {
+                            migrated_cfg = Some(cfg);
+                        }
+                    }
+                }
+            }
+
+            let seed_list: Vec<String> = if migrated_symbols.is_empty() {
+                DEFAULT_WATCHLIST.iter().map(|s| s.to_string()).collect()
+            } else {
+                migrated_symbols
+            };
+
+            for (idx, sym) in seed_list.iter().enumerate() {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO watchlist (symbol, sort_order, created_at) VALUES (?1, ?2, ?3)",
+                    params![sym, idx as i64, now],
+                );
+            }
+
+            if let Some(cfg) = migrated_cfg {
+                let _ = Self::upsert_setting_locked(&conn, "ibkr_host", &cfg.host, now);
+                let _ = Self::upsert_setting_locked(&conn, "ibkr_port", &cfg.port.to_string(), now);
+                let _ = Self::upsert_setting_locked(
+                    &conn,
+                    "ibkr_client_id",
+                    &cfg.client_id.to_string(),
+                    now,
+                );
+            }
+        }
+
+        // Ensure default settings rows exist
+        let defaults = [
+            ("ibkr_host", "10.10.66.21"),
+            ("ibkr_port", "4004"),
+            ("ibkr_client_id", "101"),
+            ("language", "zh"),
+            ("theme_mode", "dark"),
+            ("watchlist_collapsed", "false"),
+            ("active_symbol", "NVDA"),
+            ("timeframe", "5m"),
+            ("watchlist_width", "228"),
+            ("order_ticket_width", "296"),
+            ("bottom_panel_height", "210"),
+            ("margin_card_height", "126"),
+        ];
+        for (k, v) in defaults {
+            let _ = conn.execute(
+                "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
+                params![k, v, now],
+            );
+        }
+
+        Ok(())
+    }
+
+    fn upsert_setting_locked(
+        conn: &Connection,
+        key: &str,
+        value: &str,
+        now: i64,
+    ) -> Result<(), String> {
+        conn.execute(
+            "INSERT INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            params![key, value, now],
+        )
+        .map_err(|e| format!("Failed saving setting '{}': {}", key, e))?;
+        Ok(())
+    }
+
+    fn get_setting_locked(conn: &Connection, key: &str) -> Option<String> {
+        conn.query_row(
+            "SELECT value FROM app_settings WHERE key = ?1",
+            params![key],
+            |row| row.get::<_, String>(0),
+        )
+        .ok()
+    }
+
+    pub fn get_watchlist(&self) -> Result<Vec<String>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare("SELECT symbol FROM watchlist ORDER BY sort_order ASC, created_at ASC")
+            .map_err(|e| format!("SQLite prepare failed: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| row.get::<_, String>(0))
+            .map_err(|e| format!("SQLite query_map failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            if let Ok(sym) = item {
+                list.push(sym);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn add_symbol(&self, symbol: &str) -> Result<Vec<String>, String> {
+        let now = Utc::now().timestamp_millis();
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "SQLite lock poisoned".to_string())?;
+            let min_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MIN(sort_order), 1) FROM watchlist",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(1);
+
+            conn.execute(
+                "INSERT OR IGNORE INTO watchlist (symbol, sort_order, created_at) VALUES (?1, ?2, ?3)",
+                params![symbol, min_order - 1, now],
+            )
+            .map_err(|e| format!("Failed inserting symbol {}: {}", symbol, e))?;
+        }
+        self.get_watchlist()
+    }
+
+    pub fn remove_symbol(&self, symbol: &str) -> Result<Vec<String>, String> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "SQLite lock poisoned".to_string())?;
+            conn.execute("DELETE FROM watchlist WHERE symbol = ?1", params![symbol])
+                .map_err(|e| format!("Failed removing symbol {}: {}", symbol, e))?;
+        }
+        self.get_watchlist()
+    }
+
+    pub fn get_broker_config(&self) -> Result<BrokerConfig, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        let default_cfg = BrokerConfig::default();
+        let host = Self::get_setting_locked(&conn, "ibkr_host").unwrap_or(default_cfg.host);
+        let port = Self::get_setting_locked(&conn, "ibkr_port")
+            .and_then(|v| v.parse::<u16>().ok())
+            .unwrap_or(default_cfg.port);
+        let client_id = Self::get_setting_locked(&conn, "ibkr_client_id")
+            .and_then(|v| v.parse::<i32>().ok())
+            .unwrap_or(default_cfg.client_id);
+
+        Ok(BrokerConfig {
+            host,
+            port,
+            client_id,
+        })
+    }
+
+    pub fn save_broker_config(&self, cfg: &BrokerConfig) -> Result<(), String> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        Self::upsert_setting_locked(&conn, "ibkr_host", &cfg.host, now)?;
+        Self::upsert_setting_locked(&conn, "ibkr_port", &cfg.port.to_string(), now)?;
+        Self::upsert_setting_locked(&conn, "ibkr_client_id", &cfg.client_id.to_string(), now)?;
+        Ok(())
+    }
+
+    pub fn get_preferences(&self) -> Result<AppPreferences, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        let def = AppPreferences::default();
+        let language = Self::get_setting_locked(&conn, "language").unwrap_or(def.language);
+        let theme_mode = Self::get_setting_locked(&conn, "theme_mode").unwrap_or(def.theme_mode);
+        let watchlist_collapsed = Self::get_setting_locked(&conn, "watchlist_collapsed")
+            .map(|v| v == "true")
+            .unwrap_or(def.watchlist_collapsed);
+        let active_symbol =
+            Self::get_setting_locked(&conn, "active_symbol").unwrap_or(def.active_symbol);
+        let timeframe = Self::get_setting_locked(&conn, "timeframe")
+            .map(|v| Timeframe::from_str_lossy(&v))
+            .unwrap_or(def.timeframe);
+        let watchlist_width = Self::get_setting_locked(&conn, "watchlist_width")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(160, 440))
+            .unwrap_or(def.watchlist_width);
+        let order_ticket_width = Self::get_setting_locked(&conn, "order_ticket_width")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(240, 460))
+            .unwrap_or(def.order_ticket_width);
+        let bottom_panel_height = Self::get_setting_locked(&conn, "bottom_panel_height")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(120, 480))
+            .unwrap_or(def.bottom_panel_height);
+        let margin_card_height = Self::get_setting_locked(&conn, "margin_card_height")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(96, 260))
+            .unwrap_or(def.margin_card_height);
+
+        Ok(AppPreferences {
+            language,
+            theme_mode,
+            watchlist_collapsed,
+            active_symbol,
+            timeframe,
+            watchlist_width,
+            order_ticket_width,
+            bottom_panel_height,
+            margin_card_height,
+        })
+    }
+
+    pub fn save_preferences(&self, prefs: &AppPreferences) -> Result<(), String> {
+        let now = Utc::now().timestamp_millis();
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        Self::upsert_setting_locked(&conn, "language", &prefs.language, now)?;
+        Self::upsert_setting_locked(&conn, "theme_mode", &prefs.theme_mode, now)?;
+        Self::upsert_setting_locked(
+            &conn,
+            "watchlist_collapsed",
+            if prefs.watchlist_collapsed { "true" } else { "false" },
+            now,
+        )?;
+        Self::upsert_setting_locked(&conn, "active_symbol", &prefs.active_symbol, now)?;
+        Self::upsert_setting_locked(&conn, "timeframe", prefs.timeframe.as_str(), now)?;
+        Self::upsert_setting_locked(
+            &conn,
+            "watchlist_width",
+            &prefs.watchlist_width.clamp(160, 440).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "order_ticket_width",
+            &prefs.order_ticket_width.clamp(240, 460).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "bottom_panel_height",
+            &prefs.bottom_panel_height.clamp(120, 480).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "margin_card_height",
+            &prefs.margin_card_height.clamp(96, 260).to_string(),
+            now,
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_in_memory() -> SqliteStore {
+        let conn = Connection::open_in_memory().expect("in-memory sqlite");
+        conn.execute_batch(
+            "
+            CREATE TABLE IF NOT EXISTS watchlist (
+                symbol TEXT PRIMARY KEY,
+                sort_order INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS app_settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            ",
+        )
+        .expect("schema");
+        let store = SqliteStore {
+            conn: Mutex::new(conn),
+            db_path: PathBuf::from(":memory:"),
+        };
+        store.seed_if_empty(&PathBuf::from("/nonexistent")).expect("seed");
+        store
+    }
+
+    #[test]
+    fn sqlite_persists_watchlist_config_and_preferences() {
+        let store = open_in_memory();
+        let initial = store.get_watchlist().unwrap();
+        assert_eq!(initial[0], "NVDA");
+        assert!(initial.contains(&"AAPL".to_string()));
+
+        let after_add = store.add_symbol("META").unwrap();
+        assert_eq!(after_add[0], "META");
+
+        let after_remove = store.remove_symbol("TSLA").unwrap();
+        assert!(!after_remove.contains(&"TSLA".to_string()));
+
+        let cfg = BrokerConfig {
+            host: "10.0.0.5".to_string(),
+            port: 4001,
+            client_id: 202,
+        };
+        store.save_broker_config(&cfg).unwrap();
+        let loaded_cfg = store.get_broker_config().unwrap();
+        assert_eq!(loaded_cfg.host, "10.0.0.5");
+        assert_eq!(loaded_cfg.port, 4001);
+        assert_eq!(loaded_cfg.client_id, 202);
+
+        let prefs = AppPreferences {
+            language: "en".to_string(),
+            theme_mode: "light".to_string(),
+            watchlist_collapsed: true,
+            active_symbol: "META".to_string(),
+            timeframe: Timeframe::H1,
+            watchlist_width: 260,
+            order_ticket_width: 340,
+            bottom_panel_height: 280,
+            margin_card_height: 150,
+        };
+        store.save_preferences(&prefs).unwrap();
+        let loaded_prefs = store.get_preferences().unwrap();
+        assert_eq!(loaded_prefs.language, "en");
+        assert_eq!(loaded_prefs.theme_mode, "light");
+        assert!(loaded_prefs.watchlist_collapsed);
+        assert_eq!(loaded_prefs.active_symbol, "META");
+        assert_eq!(loaded_prefs.timeframe, Timeframe::H1);
+        assert_eq!(loaded_prefs.watchlist_width, 260);
+        assert_eq!(loaded_prefs.order_ticket_width, 340);
+        assert_eq!(loaded_prefs.bottom_panel_height, 280);
+        assert_eq!(loaded_prefs.margin_card_height, 150);
+    }
+}

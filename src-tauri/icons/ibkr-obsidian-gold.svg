@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 256 256">
+  <defs>
+    <filter id="Mask" x="17.5" y="20" width="221" height="221" filterUnits="userSpaceOnUse"><feOffset dy="2.5" input="SourceAlpha"/><feGaussianBlur stdDeviation="2.5" result="blur"/><feFlood flood-color="#000000" flood-opacity="0.30"/><feComposite operator="in" in2="blur"/><feComposite in="SourceGraphic"/></filter>
+    <linearGradient id="bg-grad" x1="0.1" y1="0.06" x2="0.92" y2="0.94" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="#2A2B37"/><stop offset="0.5" stop-color="#23232D"/><stop offset="1" stop-color="#191922"/></linearGradient>
+    <linearGradient id="depth-grad" x1="0.856" y1="1" x2="-0.142" y2="-0.084" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="#BA8B20"/><stop offset="0.52" stop-color="#61481A"/><stop offset="0.8" stop-color="#352B1E"/><stop offset="1" stop-color="#1F1E27"/></linearGradient>
+    <linearGradient id="blade-grad" x1="0.1" y1="0.06" x2="0.9" y2="0.94" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="#FFF0B8"/><stop offset="0.3" stop-color="#F5CA4C"/><stop offset="0.68" stop-color="#D4A329"/><stop offset="1" stop-color="#9A6D14"/></linearGradient>
+    <linearGradient id="orb-grad" x1="0.16" y1="0.12" x2="0.86" y2="0.88" gradientUnits="objectBoundingBox"><stop offset="0" stop-color="#FFF0B8"/><stop offset="0.3" stop-color="#F5CA4C"/><stop offset="0.68" stop-color="#D4A329"/><stop offset="1" stop-color="#9A6D14"/></linearGradient>
+  </defs>
+  <g transform="translate(1794 239)">
+    <rect width="256" height="256" transform="translate(-1794 -239)" fill="none"/>
+    <g transform="translate(-23 0)">
+      <g transform="matrix(1, 0, 0, 1, -1771, -239)" filter="url(#Mask)">
+        <path d="M206,64.157c0-2.445,0-4.891-.014-7.337-.012-2.06-.036-4.12-.092-6.179a89.665,89.665,0,0,0-1.184-13.453A45.368,45.368,0,0,0,200.5,24.4,43.018,43.018,0,0,0,181.686,5.6a45.423,45.423,0,0,0-12.8-4.214A89.886,89.886,0,0,0,155.435.207c-2.061-.056-4.121-.079-6.183-.092C146.8.1,144.358.1,141.911.1L113.5,0H92.249L64.34.1c-2.452,0-4.9,0-7.355.014-2.065.013-4.13.036-6.195.092A90.17,90.17,0,0,0,37.3,1.391,45.566,45.566,0,0,0,24.49,5.6,43.057,43.057,0,0,0,5.643,24.4a45.31,45.31,0,0,0-4.225,12.79A89.6,89.6,0,0,0,.233,50.641C.177,52.7.153,54.76.141,56.82.126,59.266,0,62.3,0,64.75v49l.127,28.107c0,2.449,0,4.9.014,7.347.012,2.063.036,4.125.092,6.188a89.779,89.779,0,0,0,1.186,13.471,45.416,45.416,0,0,0,4.223,12.8,43.088,43.088,0,0,0,18.845,18.826,45.53,45.53,0,0,0,12.822,4.22,90.063,90.063,0,0,0,13.481,1.184c2.065.056,4.129.08,6.195.092,2.452.015,4.9.014,7.355.014h77.571c2.447,0,4.894,0,7.341-.014,2.061-.012,4.122-.036,6.183-.092a89.767,89.767,0,0,0,13.46-1.185,45.378,45.378,0,0,0,12.79-4.218,43.048,43.048,0,0,0,18.81-18.825,45.484,45.484,0,0,0,4.216-12.807,89.966,89.966,0,0,0,1.183-13.466c.056-2.062.079-4.125.092-6.188.015-2.449.014-4.9.014-7.347,0,0,0-27.611,0-28.107V92.25c0-.367,0-28.093,0-28.093" transform="translate(25 25)" fill="url(#bg-grad)"/>
+      </g>
+    </g>
+    <circle cx="38.417" cy="38.417" r="38.417" transform="translate(-1704.558 -149.459)" fill="url(#orb-grad)"/>
+    <path d="M100.5,206H72.34c-2.452,0-4.9,0-7.355-.014-2.066-.012-4.13-.036-6.195-.092a89.967,89.967,0,0,1-13.481-1.184,45.532,45.532,0,0,1-12.822-4.219,43.1,43.1,0,0,1-18.845-18.826,45.4,45.4,0,0,1-4.223-12.8,89.732,89.732,0,0,1-1.186-13.471c-.056-2.062-.08-4.125-.093-6.187-.014-2.449-.014-4.9-.014-7.347L8,113.749V77.172L125.161,206H100.5Z" transform="translate(-1777 -214)" fill="url(#depth-grad)"/>
+    <path d="M9.121,249.464a89.734,89.734,0,0,1-1.187-13.472c-.056-2.062-.079-4.125-.092-6.187-.015-2.449-.013-4.9-.013-7.347L7.7,194.351v-49c0-1.657.058-3.585.1-5.417L58.8,80.8c1.96-.05,3.921-.072,5.882-.084,2.452-.015,4.9-.014,7.356-.014l20.765-.076L12.848,261.259A45.759,45.759,0,0,1,9.121,249.464Z" transform="translate(-1776.7 -294.601)" fill="url(#blade-grad)"/>
+  </g>
+</svg>

@@ -1,0 +1,337 @@
+import React, { useMemo, useState } from "react";
+import { RefreshCw } from "lucide-react";
+import { formatPrice, formatVolume } from "../lib/format";
+import { getDict } from "../lib/i18n";
+import { useTradingStore } from "../store/useTradingStore";
+import type { OptionLegQuote } from "../types/trading";
+
+interface OptionsChainPanelProps {
+  compact?: boolean;
+}
+
+export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = false }) => {
+  const activeSymbol = useTradingStore((s) => s.activeSymbol);
+  const optionChain = useTradingStore((s) => s.optionChain);
+  const loading = useTradingStore((s) => s.optionChainLoading);
+  const selectedOption = useTradingStore((s) => s.selectedOption);
+  const language = useTradingStore((s) => s.language);
+  const loadOptionChain = useTradingStore((s) => s.loadOptionChain);
+  const selectOptionContract = useTradingStore((s) => s.selectOptionContract);
+
+  const [nearOnly, setNearOnly] = useState(true);
+  const [liquidOnly, setLiquidOnly] = useState(false);
+  const [showGreeks, setShowGreeks] = useState(!compact);
+
+  const t = getDict(language);
+
+  const visibleRows = useMemo(() => {
+    if (!optionChain) return [];
+    let rows = optionChain.rows;
+    if (liquidOnly) {
+      rows = rows.filter((r) => r.call.volume >= 3000 || r.put.volume >= 3000);
+    }
+    if (nearOnly && rows.length > 9) {
+      const spot = optionChain.underlyingPrice;
+      const closestIdx = rows.reduce(
+        (best, row, idx) =>
+          Math.abs(row.strike - spot) < Math.abs(rows[best].strike - spot) ? idx : best,
+        0
+      );
+      const start = Math.max(0, closestIdx - (compact ? 2 : 4));
+      const end = Math.min(rows.length, closestIdx + (compact ? 3 : 5));
+      rows = rows.slice(start, end);
+    }
+    return rows;
+  }, [optionChain, nearOnly, liquidOnly, compact]);
+
+  const spotIndex = useMemo(() => {
+    if (!optionChain) return -1;
+    const spot = optionChain.underlyingPrice;
+    for (let i = 0; i < visibleRows.length; i++) {
+      if (visibleRows[i].strike > spot) return i;
+    }
+    return visibleRows.length;
+  }, [optionChain, visibleRows]);
+
+  const handleSelectLeg = (leg: OptionLegQuote) => {
+    selectOptionContract(leg, true);
+  };
+
+  if (!optionChain) {
+    return (
+      <div className="flex flex-1 items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)] text-[11px]">
+        {loading ? `${t.viewOptions}...` : t.selectOptionHint}
+      </div>
+    );
+  }
+
+  return (
+    <div className="flex flex-1 min-h-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
+      {/* Expiry Date Strip + Filters */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1.5 overflow-x-auto">
+        <div className="flex items-center gap-1 shrink-0">
+          {optionChain.expiries.map((exp) => {
+            const active = exp.expiry === optionChain.selectedExpiry;
+            return (
+              <button
+                key={exp.expiry}
+                type="button"
+                onClick={() => loadOptionChain(activeSymbol, exp.expiry)}
+                className={`px-2 py-0.5 font-num text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap border ${
+                  active
+                    ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border-[var(--color-gold)]"
+                    : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-hairline)] hover:text-[var(--text-primary)]"
+                }`}
+              >
+                {language === "zh" ? exp.labelZh : exp.labelEn}
+              </button>
+            );
+          })}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          <button
+            type="button"
+            onClick={() => setNearOnly((v) => !v)}
+            className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+              nearOnly
+                ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+            }`}
+          >
+            {nearOnly ? t.filterStrikesNear : t.filterStrikesAll}
+          </button>
+          <button
+            type="button"
+            onClick={() => setLiquidOnly((v) => !v)}
+            className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+              liquidOnly
+                ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+            }`}
+          >
+            {t.filterLiquid}
+          </button>
+          {!compact && (
+            <button
+              type="button"
+              onClick={() => setShowGreeks((v) => !v)}
+              className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+                showGreeks
+                  ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
+              }`}
+            >
+              {t.filterGreeks}
+            </button>
+          )}
+          <button
+            type="button"
+            onClick={() => loadOptionChain(activeSymbol, optionChain.selectedExpiry)}
+            title={t.refreshSnapshot}
+            className="flex h-5 w-5 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-xs"
+          >
+            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+          </button>
+        </div>
+      </div>
+
+      {/* T-Shaped Options Chain Table */}
+      <div className="flex-1 overflow-auto terminal-scroll">
+        <table className="w-full border-collapse text-right font-num text-[11px]">
+          <thead className="sticky top-0 z-10">
+            <tr className="border-b border-[var(--border-hairline)] text-[10px] font-semibold">
+              <th
+                colSpan={showGreeks ? 7 : 5}
+                className="bg-[var(--color-up-soft)] text-[var(--color-up)] text-center py-1 border-r border-[var(--border-hairline)]"
+              >
+                {t.callsHeader}
+              </th>
+              <th className="bg-[var(--bg-elevated)] text-[var(--color-gold)] text-center py-1 px-2 border-r border-[var(--border-hairline)]">
+                {t.strikeHeader}
+              </th>
+              <th
+                colSpan={showGreeks ? 7 : 5}
+                className="bg-[var(--color-down-soft)] text-[var(--color-down)] text-center py-1"
+              >
+                {t.putsHeader}
+              </th>
+            </tr>
+            <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[10px] text-[var(--text-muted)]">
+              {showGreeks && <th className="px-2 py-1 font-normal">{t.optDelta}</th>}
+              {showGreeks && <th className="px-2 py-1 font-normal">{t.optIv}</th>}
+              <th className="px-2 py-1 font-normal">{t.optOi}</th>
+              <th className="px-2 py-1 font-normal">{t.optVol}</th>
+              <th className="px-2 py-1 font-normal">{t.optBid}</th>
+              <th className="px-2 py-1 font-normal">{t.optAsk}</th>
+              <th className="px-2 py-1 font-normal border-r border-[var(--border-hairline)]">
+                {t.optLast}
+              </th>
+              <th className="px-2 py-1 font-normal text-center bg-[var(--bg-elevated)] border-r border-[var(--border-hairline)]">
+                USD
+              </th>
+              <th className="px-2 py-1 font-normal">{t.optLast}</th>
+              <th className="px-2 py-1 font-normal">{t.optBid}</th>
+              <th className="px-2 py-1 font-normal">{t.optAsk}</th>
+              <th className="px-2 py-1 font-normal">{t.optVol}</th>
+              <th className="px-2 py-1 font-normal">{t.optOi}</th>
+              {showGreeks && <th className="px-2 py-1 font-normal">{t.optIv}</th>}
+              {showGreeks && <th className="px-2 py-1 font-normal">{t.optDelta}</th>}
+            </tr>
+          </thead>
+
+          <tbody className="divide-y divide-[var(--border-hairline)]/50">
+            {visibleRows.map((row, idx) => {
+              const callSelected = selectedOption?.contractKey === row.call.contractKey;
+              const putSelected = selectedOption?.contractKey === row.put.contractKey;
+              const callBg = callSelected
+                ? "bg-[var(--bg-active)]"
+                : row.call.itm
+                  ? "bg-[var(--itm-call-bg)]"
+                  : "bg-transparent";
+              const putBg = putSelected
+                ? "bg-[var(--bg-active)]"
+                : row.put.itm
+                  ? "bg-[var(--itm-put-bg)]"
+                  : "bg-transparent";
+
+              return (
+                <React.Fragment key={row.strike}>
+                  {idx === spotIndex && (
+                    <tr className="bg-[var(--color-gold-soft)] border-y border-[var(--color-gold)]/50">
+                      <td
+                        colSpan={showGreeks ? 15 : 11}
+                        className="py-1 text-center text-[10px] font-semibold text-[var(--color-gold)]"
+                      >
+                        {t.spotDividerPrefix} {formatPrice(optionChain.underlyingPrice)} ·{" "}
+                        <span className="text-[var(--text-secondary)] font-normal">
+                          {t.spotDividerHint}
+                        </span>
+                      </td>
+                    </tr>
+                  )}
+                  <tr className="transition-colors">
+                    {/* CALL side cells */}
+                    {showGreeks && (
+                      <td
+                        onClick={() => handleSelectLeg(row.call)}
+                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
+                          callSelected ? "text-[var(--color-gold)] font-bold" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {row.call.delta >= 0 ? `+${row.call.delta.toFixed(2)}` : row.call.delta.toFixed(2)}
+                      </td>
+                    )}
+                    {showGreeks && (
+                      <td
+                        onClick={() => handleSelectLeg(row.call)}
+                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
+                          callSelected ? "text-[var(--color-gold)]" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {row.call.iv.toFixed(1)}%
+                      </td>
+                    )}
+                    <td
+                      onClick={() => handleSelectLeg(row.call)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-secondary)]`}
+                    >
+                      {formatVolume(row.call.openInterest)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.call)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-primary)]`}
+                    >
+                      {formatVolume(row.call.volume)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.call)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
+                    >
+                      {formatPrice(row.call.bid)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.call)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
+                    >
+                      {formatPrice(row.call.ask)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.call)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold border-r border-[var(--border-hairline)] ${callBg} text-[var(--text-primary)]`}
+                    >
+                      {formatPrice(row.call.last)}
+                    </td>
+
+                    {/* Center Strike Spine */}
+                    <td
+                      className={`px-2.5 py-1.5 text-center font-bold border-r border-[var(--border-hairline)] ${
+                        callSelected || putSelected
+                          ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
+                          : "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                      }`}
+                    >
+                      {row.strike.toFixed(1)}
+                    </td>
+
+                    {/* PUT side cells */}
+                    <td
+                      onClick={() => handleSelectLeg(row.put)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold ${putBg} text-[var(--text-primary)]`}
+                    >
+                      {formatPrice(row.put.last)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.put)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
+                    >
+                      {formatPrice(row.put.bid)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.put)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
+                    >
+                      {formatPrice(row.put.ask)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.put)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-primary)]`}
+                    >
+                      {formatVolume(row.put.volume)}
+                    </td>
+                    <td
+                      onClick={() => handleSelectLeg(row.put)}
+                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-secondary)]`}
+                    >
+                      {formatVolume(row.put.openInterest)}
+                    </td>
+                    {showGreeks && (
+                      <td
+                        onClick={() => handleSelectLeg(row.put)}
+                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
+                          putSelected ? "text-[var(--color-gold)]" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {row.put.iv.toFixed(1)}%
+                      </td>
+                    )}
+                    {showGreeks && (
+                      <td
+                        onClick={() => handleSelectLeg(row.put)}
+                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
+                          putSelected ? "text-[var(--color-gold)] font-bold" : "text-[var(--text-secondary)]"
+                        }`}
+                      >
+                        {row.put.delta.toFixed(2)}
+                      </td>
+                    )}
+                  </tr>
+                </React.Fragment>
+              );
+            })}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+};

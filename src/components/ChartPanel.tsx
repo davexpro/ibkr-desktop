@@ -1,0 +1,749 @@
+import React, { useEffect, useRef, useState } from "react";
+import {
+  dispose,
+  init,
+  registerOverlay,
+  type Chart,
+  type DeepPartial,
+  type KLineData,
+  type Period,
+  type Styles,
+} from "klinecharts";
+import {
+  CandlestickChart,
+  Crosshair,
+  GitCommitHorizontal,
+  Minus,
+  MoveUpRight,
+  RefreshCw,
+  SlidersHorizontal,
+  Table2,
+  Trash2,
+  TrendingUp,
+} from "lucide-react";
+import { formatPrice, formatSignedCurrency, formatSignedPct, formatVolume } from "../lib/format";
+import { getDict, TIMEFRAME_LABELS } from "../lib/i18n";
+import { isMacOS } from "../lib/tauri";
+import { subscribeLiveBarUpdates, useTradingStore } from "../store/useTradingStore";
+import type { ResolvedTheme, Timeframe } from "../types/trading";
+import { OptionsChainPanel } from "./OptionsChainPanel";
+
+const TIMEFRAMES: { id: Timeframe; period: Period }[] = [
+  { id: "1m", period: { type: "minute", span: 1 } },
+  { id: "5m", period: { type: "minute", span: 5 } },
+  { id: "15m", period: { type: "minute", span: 15 } },
+  { id: "1h", period: { type: "hour", span: 1 } },
+  { id: "1d", period: { type: "day", span: 1 } },
+];
+
+type DrawToolId =
+  | "cursor"
+  | "horizontalStraightLine"
+  | "segment"
+  | "rayLine"
+  | "fibonacciLine"
+  | "priceChannelLine";
+
+interface TradingRefExtend {
+  label: string;
+  color: string;
+  dashed?: boolean;
+}
+
+let overlayRegistered = false;
+function ensureTradingOverlayRegistered() {
+  if (overlayRegistered) return;
+  overlayRegistered = true;
+  registerOverlay<TradingRefExtend>({
+    name: "tradingRefLine",
+    totalStep: 2,
+    lock: true,
+    needDefaultPointFigure: false,
+    needDefaultXAxisFigure: false,
+    needDefaultYAxisFigure: false,
+    createPointFigures: ({ coordinates, bounding, overlay }) => {
+      const coord = coordinates[0];
+      if (!coord) return [];
+      const ext = overlay.extendData ?? { label: "", color: "#f0b90b", dashed: true };
+      const y = coord.y;
+      return [
+        {
+          type: "line",
+          attrs: {
+            coordinates: [
+              { x: 0, y },
+              { x: bounding.width, y },
+            ],
+          },
+          styles: {
+            style: ext.dashed === false ? "solid" : "dashed",
+            color: ext.color,
+            size: 1,
+            dashedValue: [4, 4],
+          },
+          ignoreEvent: true,
+        },
+        {
+          type: "text",
+          attrs: {
+            x: 10,
+            y,
+            text: ext.label,
+            align: "left",
+            baseline: "middle",
+          },
+          styles: {
+            style: "fill",
+            color: "#ffffff",
+            size: 10,
+            family: 'ui-monospace, "SF Mono", Menlo, monospace',
+            weight: 600,
+            backgroundColor: ext.color,
+            paddingLeft: 6,
+            paddingRight: 6,
+            paddingTop: 2,
+            paddingBottom: 2,
+            borderRadius: 2,
+          },
+          ignoreEvent: true,
+        },
+      ];
+    },
+  });
+}
+
+function buildChartStyles(theme: ResolvedTheme): DeepPartial<Styles> {
+  const isDark = theme === "dark";
+  const up = isDark ? "#00c087" : "#00996c";
+  const down = isDark ? "#f6465d" : "#df2d48";
+  const gridColor = isDark ? "#1a1f2c" : "#e5ebf3";
+  const borderColor = isDark ? "#222630" : "#d6dde8";
+  const textColor = isDark ? "#8d97ab" : "#475569";
+  const crossBg = isDark ? "#252c3d" : "#1e293b";
+
+  return {
+    grid: {
+      show: true,
+      horizontal: { show: true, size: 1, color: gridColor, style: "dashed", dashedValue: [2, 3] },
+      vertical: { show: true, size: 1, color: gridColor, style: "dashed", dashedValue: [2, 3] },
+    },
+    candle: {
+      type: "candle_solid",
+      bar: {
+        upColor: up,
+        downColor: down,
+        noChangeColor: "#888888",
+        upBorderColor: up,
+        downBorderColor: down,
+        noChangeBorderColor: "#888888",
+        upWickColor: up,
+        downWickColor: down,
+        noChangeWickColor: "#888888",
+      },
+      priceMark: {
+        show: true,
+        high: { show: true, color: textColor, textSize: 10, textFamily: "ui-monospace, monospace" },
+        low: { show: true, color: textColor, textSize: 10, textFamily: "ui-monospace, monospace" },
+        last: {
+          show: true,
+          upColor: up,
+          downColor: down,
+          noChangeColor: "#888888",
+          line: { show: true, style: "dashed", dashedValue: [3, 3], size: 1 },
+          text: {
+            show: true,
+            size: 11,
+            family: "ui-monospace, monospace",
+            weight: 600,
+            color: "#ffffff",
+            paddingLeft: 5,
+            paddingRight: 5,
+            paddingTop: 2,
+            paddingBottom: 2,
+            borderRadius: 2,
+          },
+        },
+      },
+      tooltip: {
+        showRule: "always",
+        showType: "standard",
+        title: { show: false, size: 11, family: "ui-monospace, monospace", color: textColor },
+        legend: { size: 11, family: "ui-monospace, monospace", color: textColor },
+      },
+    },
+    indicator: {
+      bars: [
+        {
+          upColor: isDark ? "rgba(0, 192, 135, 0.45)" : "rgba(0, 153, 108, 0.42)",
+          downColor: isDark ? "rgba(246, 70, 93, 0.45)" : "rgba(223, 45, 72, 0.42)",
+          noChangeColor: "rgba(136, 136, 136, 0.4)",
+          style: "fill",
+        },
+      ],
+      lines: [
+        { color: "#f0b90b", size: 1, style: "solid", smooth: false, dashedValue: [2, 2] },
+        { color: "#3b82f6", size: 1, style: "solid", smooth: false, dashedValue: [2, 2] },
+        { color: "#a855f7", size: 1, style: "solid", smooth: false, dashedValue: [2, 2] },
+      ],
+      tooltip: {
+        showRule: "always",
+        showType: "standard",
+        title: { show: true, showName: true, showParams: true, size: 10, color: textColor },
+        legend: { size: 10, family: "ui-monospace, monospace", color: textColor },
+      },
+    },
+    xAxis: {
+      axisLine: { show: true, color: borderColor, size: 1 },
+      tickLine: { show: true, color: borderColor, size: 1, length: 3 },
+      tickText: { color: textColor, size: 10, family: "ui-monospace, monospace" },
+    },
+    yAxis: {
+      axisLine: { show: true, color: borderColor, size: 1 },
+      tickLine: { show: true, color: borderColor, size: 1, length: 3 },
+      tickText: { color: textColor, size: 10, family: "ui-monospace, monospace" },
+    },
+    separator: {
+      size: 1,
+      color: borderColor,
+      fill: true,
+      activeBackgroundColor: "rgba(240, 185, 11, 0.2)",
+    },
+    crosshair: {
+      show: true,
+      horizontal: {
+        show: true,
+        line: { show: true, style: "dashed", dashedValue: [3, 3], size: 1, color: "#64748b" },
+        text: {
+          show: true,
+          color: "#ffffff",
+          size: 11,
+          family: "ui-monospace, monospace",
+          backgroundColor: crossBg,
+          borderRadius: 2,
+          paddingLeft: 4,
+          paddingRight: 4,
+          paddingTop: 2,
+          paddingBottom: 2,
+        },
+      },
+      vertical: {
+        show: true,
+        line: { show: true, style: "dashed", dashedValue: [3, 3], size: 1, color: "#64748b" },
+        text: {
+          show: true,
+          color: "#ffffff",
+          size: 11,
+          family: "ui-monospace, monospace",
+          backgroundColor: crossBg,
+          borderRadius: 2,
+          paddingLeft: 4,
+          paddingRight: 4,
+          paddingTop: 2,
+          paddingBottom: 2,
+        },
+      },
+    },
+  };
+}
+
+export const ChartPanel: React.FC = () => {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const chartRef = useRef<Chart | null>(null);
+  const liveBarCallbackRef = useRef<((data: KLineData) => void) | null>(null);
+  const [loadingBars, setLoadingBars] = useState(false);
+  const [activeDrawTool, setActiveDrawTool] = useState<DrawToolId>("cursor");
+
+  const activeSymbol = useTradingStore((s) => s.activeSymbol);
+  const timeframe = useTradingStore((s) => s.timeframe);
+  const centerView = useTradingStore((s) => s.centerView);
+  const quote = useTradingStore((s) => s.quotes[s.activeSymbol]);
+  const optionChain = useTradingStore((s) => s.optionChain);
+  const brokerConnected = useTradingStore((s) => s.status.connected);
+  const brokerMode = useTradingStore((s) => s.status.mode);
+  const indicators = useTradingStore((s) => s.indicators);
+  const resolvedTheme = useTradingStore((s) => s.resolvedTheme);
+  const language = useTradingStore((s) => s.language);
+  const positions = useTradingStore((s) => s.positions);
+  const orders = useTradingStore((s) => s.orders);
+
+  const setTimeframe = useTradingStore((s) => s.setTimeframe);
+  const setCenterView = useTradingStore((s) => s.setCenterView);
+  const toggleIndicator = useTradingStore((s) => s.toggleIndicator);
+  const fetchBars = useTradingStore((s) => s.fetchBars);
+
+  const t = getDict(language);
+  const mac = isMacOS();
+
+  const activeSymbolRef = useRef(activeSymbol);
+  const timeframeRef = useRef(timeframe);
+  activeSymbolRef.current = activeSymbol;
+  timeframeRef.current = timeframe;
+
+  // 1) Mount & dispose KLineChart once (keep alive hidden when viewing Options Chain for instant switching!)
+  useEffect(() => {
+    const el = containerRef.current;
+    if (!el) return;
+
+    ensureTradingOverlayRegistered();
+    const chart = init(el, {
+      styles: buildChartStyles(useTradingStore.getState().resolvedTheme),
+    });
+    if (!chart) return;
+    chartRef.current = chart;
+
+    chart.setDataLoader({
+      getBars: async ({ type, callback }) => {
+        if (type !== "init" && type !== "update") {
+          callback([], false);
+          return;
+        }
+        setLoadingBars(true);
+        try {
+          const bars = await useTradingStore
+            .getState()
+            .fetchBars(activeSymbolRef.current, timeframeRef.current);
+          const klineData: KLineData[] = bars.map((b) => ({
+            timestamp: b.timestamp,
+            open: b.open,
+            high: b.high,
+            low: b.low,
+            close: b.close,
+            volume: b.volume,
+          }));
+          callback(klineData, false);
+        } finally {
+          setLoadingBars(false);
+        }
+      },
+      subscribeBar: ({ callback }) => {
+        liveBarCallbackRef.current = callback;
+      },
+      unsubscribeBar: () => {
+        liveBarCallbackRef.current = null;
+      },
+    });
+
+    const initialInd = useTradingStore.getState().indicators;
+    if (initialInd.ma) {
+      chart.createIndicator({ name: "MA", paneId: "candle_pane", calcParams: [7, 25, 99] }, true);
+    }
+    if (initialInd.vol) {
+      chart.createIndicator({ name: "VOL" });
+    }
+
+    const resizeObserver = new ResizeObserver(() => {
+      chart.resize();
+    });
+    resizeObserver.observe(el);
+
+    return () => {
+      resizeObserver.disconnect();
+      liveBarCallbackRef.current = null;
+      dispose(el);
+      chartRef.current = null;
+    };
+  }, []);
+
+  // Resize when returning to chart tab
+  useEffect(() => {
+    if (centerView === "chart") {
+      window.requestAnimationFrame(() => chartRef.current?.resize());
+    }
+  }, [centerView]);
+
+  // 2) Live bar stream updates without React rerender
+  useEffect(() => {
+    return subscribeLiveBarUpdates((event) => {
+      if (
+        event.symbol === activeSymbolRef.current &&
+        event.timeframe === timeframeRef.current &&
+        liveBarCallbackRef.current
+      ) {
+        liveBarCallbackRef.current({
+          timestamp: event.bar.timestamp,
+          open: event.bar.open,
+          high: event.bar.high,
+          low: event.bar.low,
+          close: event.bar.close,
+          volume: event.bar.volume,
+        });
+      }
+    });
+  }, []);
+
+  // 3) Reload bars when symbol, timeframe, or broker changes
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    const tfObj = TIMEFRAMES.find((tf) => tf.id === timeframe) ?? TIMEFRAMES[1];
+    chart.setSymbol({
+      ticker: activeSymbol,
+      pricePrecision: 2,
+      volumePrecision: 0,
+    });
+    chart.setPeriod(tfObj.period);
+  }, [activeSymbol, timeframe, brokerConnected, brokerMode]);
+
+  // 4) Sync MA / VOL indicators
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    const existingMa = chart.getIndicators({ name: "MA", paneId: "candle_pane" });
+    if (indicators.ma && existingMa.length === 0) {
+      chart.createIndicator({ name: "MA", paneId: "candle_pane", calcParams: [7, 25, 99] }, true);
+    } else if (!indicators.ma && existingMa.length > 0) {
+      chart.removeIndicator({ name: "MA", paneId: "candle_pane" });
+    }
+
+    const existingVol = chart.getIndicators({ name: "VOL" });
+    if (indicators.vol && existingVol.length === 0) {
+      chart.createIndicator({ name: "VOL" });
+    } else if (!indicators.vol && existingVol.length > 0) {
+      chart.removeIndicator({ name: "VOL" });
+    }
+  }, [indicators.ma, indicators.vol]);
+
+  // 5) Re-theme chart canvas
+  useEffect(() => {
+    chartRef.current?.setStyles(buildChartStyles(resolvedTheme));
+  }, [resolvedTheme]);
+
+  // 6) Sync localized Position Avg Cost & Pending Order Reference Lines
+  useEffect(() => {
+    const chart = chartRef.current;
+    if (!chart) return;
+
+    chart.removeOverlay({ groupId: "trading-refs" });
+    const dataList = chart.getDataList();
+    const anchorTs = dataList.length > 0 ? dataList[dataList.length - 1].timestamp : Date.now();
+
+    const pos = positions.find(
+      (p) => !p.isOption && p.symbol === activeSymbol && Math.abs(p.quantity) > 1e-6
+    );
+    if (pos && pos.avgCost > 0) {
+      chart.createOverlay({
+        name: "tradingRefLine",
+        groupId: "trading-refs",
+        paneId: "candle_pane",
+        lock: true,
+        points: [{ timestamp: anchorTs, value: pos.avgCost }],
+        extendData: {
+          label: `${t.avgCostLine} ${pos.avgCost.toFixed(2)}`,
+          color: resolvedTheme === "dark" ? "#d49b00" : "#b87400",
+          dashed: true,
+        } satisfies TradingRefExtend,
+      });
+    }
+
+    const activeOrders = orders.filter(
+      (o) =>
+        !o.isOption &&
+        o.symbol === activeSymbol &&
+        (o.limitPrice != null || o.stopPrice != null) &&
+        (o.status === "Submitted" || o.status === "PreSubmitted")
+    );
+
+    for (const ord of activeOrders) {
+      const px = ord.limitPrice ?? ord.stopPrice ?? 0;
+      if (px <= 0) continue;
+      const prefix =
+        ord.orderType === "STP"
+          ? t.stopLine
+          : ord.side === "BUY"
+            ? t.limitBuyLine
+            : t.limitSellLine;
+      chart.createOverlay({
+        name: "tradingRefLine",
+        groupId: "trading-refs",
+        paneId: "candle_pane",
+        lock: true,
+        points: [{ timestamp: anchorTs, value: px }],
+        extendData: {
+          label: `${prefix} ${px.toFixed(2)}`,
+          color: ord.side === "BUY" ? "#2563eb" : "#e53e56",
+          dashed: true,
+        } satisfies TradingRefExtend,
+      });
+    }
+  }, [activeSymbol, positions, orders, resolvedTheme, loadingBars, language, t]);
+
+  const handleSelectDrawTool = (tool: DrawToolId) => {
+    setActiveDrawTool(tool);
+    if (tool === "cursor" || !chartRef.current) return;
+    chartRef.current.createOverlay({
+      name: tool,
+      groupId: "user-drawings",
+      onDrawEnd: () => setActiveDrawTool("cursor"),
+    });
+  };
+
+  const handleClearDrawings = () => {
+    chartRef.current?.removeOverlay({ groupId: "user-drawings" });
+    setActiveDrawTool("cursor");
+  };
+
+  const handleManualReload = async () => {
+    const chart = chartRef.current;
+    if (!chart) return;
+    setLoadingBars(true);
+    try {
+      await fetchBars(activeSymbol, timeframe);
+      chart.resetData();
+    } finally {
+      setLoadingBars(false);
+    }
+  };
+
+  const change = quote?.change ?? 0;
+  const isUp = change > 0;
+  const isDown = change < 0;
+  const priceColor = isUp
+    ? "text-[var(--color-up)]"
+    : isDown
+      ? "text-[var(--color-down)]"
+      : "text-[var(--text-primary)]";
+
+  const drawTools: { id: DrawToolId; icon: React.ReactNode; label: string }[] = [
+    { id: "cursor", icon: <Crosshair className="h-3.5 w-3.5" />, label: "十字星" },
+    { id: "horizontalStraightLine", icon: <Minus className="h-3.5 w-3.5" />, label: "水平线" },
+    { id: "segment", icon: <TrendingUp className="h-3.5 w-3.5" />, label: "趋势线段" },
+    { id: "rayLine", icon: <MoveUpRight className="h-3.5 w-3.5" />, label: "射线" },
+    { id: "fibonacciLine", icon: <SlidersHorizontal className="h-3.5 w-3.5" />, label: "斐波那契" },
+    { id: "priceChannelLine", icon: <GitCommitHorizontal className="h-3.5 w-3.5" />, label: "价格通道" },
+  ];
+
+  return (
+    <section className="flex flex-1 min-w-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
+      {/* Instrument KPI Header Bar + K线图表 / 期权链 [T型] Primary Switcher */}
+      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 gap-2">
+        <div className="flex items-center gap-3 min-w-0 overflow-hidden">
+          <div className="flex items-center gap-1.5 shrink-0">
+            <span className="font-num text-[14px] font-bold tracking-tight text-[var(--text-primary)]">
+              {activeSymbol}
+            </span>
+            <span className="px-1.5 py-0.25 text-[10px] font-medium bg-[var(--color-gold-soft)] text-[var(--color-gold)] rounded-xs">
+              {t.usEquity}
+            </span>
+          </div>
+
+          <div className="flex items-baseline gap-1.5 shrink-0">
+            <span className={`font-num text-[14px] font-bold ${priceColor}`}>
+              {formatPrice(quote?.last)}
+            </span>
+            <span className={`font-num text-[11px] font-medium ${priceColor}`}>
+              {quote
+                ? `${formatSignedCurrency(quote.change)} (${formatSignedPct(quote.changePct)})`
+                : "—"}
+            </span>
+          </div>
+
+          {/* KPI Micro Metrics */}
+          <div className="hidden lg:flex items-center gap-3 text-[10px] overflow-hidden">
+            {centerView === "chart" ? (
+              <>
+                <KpiPair label={t.prevClose} value={formatPrice(quote?.prevClose)} />
+                <KpiPair label={t.dayHigh} value={formatPrice(quote?.dayHigh)} />
+                <KpiPair label={t.dayLow} value={formatPrice(quote?.dayLow)} />
+                <KpiPair label={t.volume} value={formatVolume(quote?.volume)} />
+              </>
+            ) : (
+              <>
+                <KpiPair
+                  label={t.histVol}
+                  value={optionChain ? `${optionChain.hv.toFixed(1)}%` : "—"}
+                />
+                <KpiPair
+                  label={t.pcr}
+                  value={optionChain ? optionChain.pcr.toFixed(2) : "—"}
+                />
+              </>
+            )}
+            <KpiPair
+              label={t.impliedVol}
+              value={quote ? `${quote.impliedVol.toFixed(1)}%` : "—"}
+              valueClass="text-[var(--color-gold)]"
+            />
+            <KpiPair
+              label={t.sessionLabel}
+              value={t.sessionRegular}
+              valueClass="text-[var(--color-up)]"
+              className="hidden 2xl:flex"
+            />
+          </div>
+        </div>
+
+        {/* Prominent View Switcher: K线图表 | 期权链 [T型] */}
+        <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-xs p-0.5 shrink-0">
+          <button
+            type="button"
+            onClick={() => setCenterView("chart")}
+            className={`flex items-center gap-1 px-2.5 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap ${
+              centerView === "chart"
+                ? "bg-[var(--bg-panel)] text-[var(--text-primary)] border border-[var(--border-strong)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+            }`}
+          >
+            <CandlestickChart className="h-3.5 w-3.5 text-[var(--color-gold)]" />
+            <span>{t.viewChart}</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setCenterView("options")}
+            title={`${t.viewOptions} (${mac ? "⌘O" : "Ctrl+O"})`}
+            className={`flex items-center gap-1 px-2.5 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap ${
+              centerView === "options"
+                ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border border-[var(--color-gold)]"
+                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+            }`}
+          >
+            <Table2 className="h-3.5 w-3.5" />
+            <span>{t.viewOptions}</span>
+            <span
+              className={`px-1 text-[9px] rounded-xs font-bold ${
+                centerView === "options"
+                  ? "bg-black/20 text-[var(--color-gold-ink)]"
+                  : "bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+              }`}
+            >
+              {t.tQuoteBadge}
+            </span>
+          </button>
+        </div>
+      </div>
+
+      {/* Sub-view 1: K-Line Chart with Toolbar + 36px Left Drawing Rail */}
+      <div
+        className={`flex-1 min-h-0 flex-col overflow-hidden ${
+          centerView === "chart" ? "flex" : "hidden"
+        }`}
+      >
+        {/* Chart Timeframe & Indicator Bar */}
+        <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)]/80 px-2.5 gap-2">
+          <div className="flex items-center gap-1.5">
+            <div className="flex items-center gap-0.5">
+              {TIMEFRAMES.map((tf) => (
+                <button
+                  key={tf.id}
+                  type="button"
+                  onClick={() => setTimeframe(tf.id)}
+                  className={`px-2 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs ${
+                    timeframe === tf.id
+                      ? "bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/50"
+                      : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
+                  }`}
+                >
+                  {TIMEFRAME_LABELS[tf.id][language]}
+                </button>
+              ))}
+            </div>
+
+            <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-1" />
+
+            <button
+              type="button"
+              onClick={() => toggleIndicator("ma")}
+              className={`px-2 h-6 text-[11px] font-semibold border transition-colors cursor-pointer rounded-xs ${
+                indicators.ma
+                  ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
+              }`}
+            >
+              {t.indMa}
+            </button>
+            <button
+              type="button"
+              onClick={() => toggleIndicator("vol")}
+              className={`px-2 h-6 text-[11px] font-semibold border transition-colors cursor-pointer rounded-xs ${
+                indicators.vol
+                  ? "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
+                  : "border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)]"
+              }`}
+            >
+              {t.indVol}
+            </button>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="hidden xl:inline font-num text-[10px] text-[var(--text-muted)]">
+              <span className="text-[#f0b90b]">MA(7)</span>{" "}
+              <span className="text-[#3b82f6] ml-1.5">MA(25)</span>{" "}
+              <span className="text-[#a855f7] ml-1.5">MA(99)</span>
+            </span>
+            <button
+              type="button"
+              onClick={handleManualReload}
+              title={t.refreshSnapshot}
+              className="flex h-6 w-6 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-xs"
+            >
+              <RefreshCw className={`h-3 w-3 ${loadingBars ? "animate-spin" : ""}`} />
+            </button>
+          </div>
+        </div>
+
+        {/* Body: 36px Left Drawing Rail + KLineChart Canvas */}
+        <div className="flex flex-1 min-h-0 overflow-hidden">
+          <div className="flex w-9 shrink-0 flex-col items-center justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] py-1.5">
+            <div className="flex flex-col items-center gap-1">
+              {drawTools.map((tool) => (
+                <button
+                  key={tool.id}
+                  type="button"
+                  title={tool.label}
+                  onClick={() => handleSelectDrawTool(tool.id)}
+                  className={`flex h-7 w-7 items-center justify-center rounded-xs transition-colors cursor-pointer ${
+                    activeDrawTool === tool.id
+                      ? "bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/50"
+                      : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] border border-transparent"
+                  }`}
+                >
+                  {tool.icon}
+                </button>
+              ))}
+            </div>
+
+            <button
+              type="button"
+              title={t.clearDrawings}
+              onClick={handleClearDrawings}
+              className="flex h-7 w-7 items-center justify-center rounded-xs text-[var(--text-muted)] hover:bg-[var(--color-down-soft)] hover:text-[var(--color-down)] transition-colors cursor-pointer"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+
+          <div className="relative flex-1 min-w-0 min-h-0 bg-[var(--bg-canvas)]">
+            <div ref={containerRef} className="h-full w-full" />
+            {loadingBars && (
+              <div className="pointer-events-none absolute top-2 right-16 px-2 py-0.5 text-[10px] font-num bg-[var(--bg-panel)]/90 border border-[var(--border-hairline)] text-[var(--text-secondary)] rounded-xs">
+                {t.loadingBars}
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Sub-view 2: Full T-Shaped Options Chain */}
+      {centerView === "options" && <OptionsChainPanel />}
+    </section>
+  );
+};
+
+interface KpiPairProps {
+  label: string;
+  value: string;
+  valueClass?: string;
+  className?: string;
+}
+
+const KpiPair: React.FC<KpiPairProps> = ({
+  label,
+  value,
+  valueClass = "text-[var(--text-primary)]",
+  className = "flex",
+}) => (
+  <div className={`${className} flex-col leading-tight shrink-0`}>
+    <span className="text-[9px] text-[var(--text-muted)]">{label}</span>
+    <span className={`font-num text-[11px] font-semibold ${valueClass}`}>{value}</span>
+  </div>
+);
