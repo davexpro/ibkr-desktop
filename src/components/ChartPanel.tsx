@@ -259,7 +259,9 @@ export const ChartPanel: React.FC = () => {
   const quote = useTradingStore((s) => s.quotes[s.activeSymbol]);
   const optionChain = useTradingStore((s) => s.optionChain);
   const brokerConnected = useTradingStore((s) => s.status.connected);
-  const brokerMode = useTradingStore((s) => s.status.mode);
+  const connecting = useTradingStore((s) => s.connecting);
+  const connectionRevision = useTradingStore((s) => s.connectionRevision);
+  const ibkrConfig = useTradingStore((s) => s.ibkrConfig);
   const indicators = useTradingStore((s) => s.indicators);
   const resolvedTheme = useTradingStore((s) => s.resolvedTheme);
   const language = useTradingStore((s) => s.language);
@@ -268,6 +270,9 @@ export const ChartPanel: React.FC = () => {
 
   const setTimeframe = useTradingStore((s) => s.setTimeframe);
   const setCenterView = useTradingStore((s) => s.setCenterView);
+  const openOptionsWindow = useTradingStore((s) => s.openOptionsWindow);
+  const openSettingsWindow = useTradingStore((s) => s.openSettingsWindow);
+  const connectBroker = useTradingStore((s) => s.connectBroker);
   const toggleIndicator = useTradingStore((s) => s.toggleIndicator);
   const fetchBars = useTradingStore((s) => s.fetchBars);
 
@@ -276,6 +281,7 @@ export const ChartPanel: React.FC = () => {
 
   const activeSymbolRef = useRef(activeSymbol);
   const timeframeRef = useRef(timeframe);
+  const lastChartKeyRef = useRef<string>("");
   activeSymbolRef.current = activeSymbol;
   timeframeRef.current = timeframe;
 
@@ -371,18 +377,28 @@ export const ChartPanel: React.FC = () => {
     });
   }, []);
 
-  // 3) Reload bars when symbol, timeframe, or broker changes
+  // 3) Reload bars whenever symbol, timeframe, or IBKR connection state changes
   useEffect(() => {
     const chart = chartRef.current;
     if (!chart) return;
     const tfObj = TIMEFRAMES.find((tf) => tf.id === timeframe) ?? TIMEFRAMES[1];
-    chart.setSymbol({
-      ticker: activeSymbol,
-      pricePrecision: 2,
-      volumePrecision: 0,
-    });
-    chart.setPeriod(tfObj.period);
-  }, [activeSymbol, timeframe, brokerConnected, brokerMode]);
+    const key = `${activeSymbol}:${timeframe}`;
+    const symbolOrTfChanged = lastChartKeyRef.current !== key;
+    lastChartKeyRef.current = key;
+
+    if (symbolOrTfChanged) {
+      chart.setSymbol({
+        ticker: activeSymbol,
+        pricePrecision: 2,
+        volumePrecision: 0,
+      });
+      chart.setPeriod(tfObj.period);
+    } else {
+      // Explicitly resetData when brokerConnected / connectionRevision changes on the same symbol+tf,
+      // because KLineChart v10 skips getBars when ticker & period are unchanged.
+      chart.resetData();
+    }
+  }, [activeSymbol, timeframe, brokerConnected, connectionRevision]);
 
   // 4) Sync MA / VOL indicators
   useEffect(() => {
@@ -513,25 +529,36 @@ export const ChartPanel: React.FC = () => {
     { id: "priceChannelLine", icon: <GitCommitHorizontal className="h-3.5 w-3.5" />, label: "价格通道" },
   ];
 
+  const activeSecType =
+    quote?.secType ||
+    positions.find((p) => !p.isOption && p.symbol === activeSymbol)?.secType ||
+    "STK";
+  const assetBadgeLabel =
+    activeSecType === "FUT"
+      ? t.usFuture
+      : activeSecType === "IND"
+        ? t.usIndex
+        : t.usEquity;
+
   return (
     <section className="flex flex-1 min-w-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
       {/* Instrument KPI Header Bar + K线图表 / 期权链 [T型] Primary Switcher */}
-      <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3 gap-2">
-        <div className="flex items-center gap-3 min-w-0 overflow-hidden">
-          <div className="flex items-center gap-1.5 shrink-0">
-            <span className="font-num text-[14px] font-bold tracking-tight text-[var(--text-primary)]">
+      <div className="flex h-13 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-4 gap-3">
+        <div className="flex items-center gap-4 min-w-0 overflow-hidden">
+          <div className="flex items-center gap-2 shrink-0">
+            <span className="font-num text-[15px] font-bold tracking-tight text-[var(--text-primary)]">
               {activeSymbol}
             </span>
-            <span className="px-1.5 py-0.25 text-[10px] font-medium bg-[var(--color-gold-soft)] text-[var(--color-gold)] rounded-xs">
-              {t.usEquity}
+            <span className="px-2 py-0.5 text-[11px] font-medium bg-[var(--color-gold-soft)] text-[var(--color-gold)] rounded-[4px]">
+              {assetBadgeLabel}
             </span>
           </div>
 
-          <div className="flex items-baseline gap-1.5 shrink-0">
-            <span className={`font-num text-[14px] font-bold ${priceColor}`}>
+          <div className="flex items-baseline gap-2 shrink-0">
+            <span className={`font-num text-[16px] font-bold ${priceColor}`}>
               {formatPrice(quote?.last)}
             </span>
-            <span className={`font-num text-[11px] font-medium ${priceColor}`}>
+            <span className={`font-num text-[12px] font-medium ${priceColor}`}>
               {quote
                 ? `${formatSignedCurrency(quote.change)} (${formatSignedPct(quote.changePct)})`
                 : "—"}
@@ -539,7 +566,7 @@ export const ChartPanel: React.FC = () => {
           </div>
 
           {/* KPI Micro Metrics */}
-          <div className="hidden lg:flex items-center gap-3 text-[10px] overflow-hidden">
+          <div className="hidden lg:flex items-center gap-4 text-[11px] overflow-hidden">
             {centerView === "chart" ? (
               <>
                 <KpiPair label={t.prevClose} value={formatPrice(quote?.prevClose)} />
@@ -551,17 +578,17 @@ export const ChartPanel: React.FC = () => {
               <>
                 <KpiPair
                   label={t.histVol}
-                  value={optionChain ? `${optionChain.hv.toFixed(1)}%` : "—"}
+                  value={optionChain?.hv != null ? `${optionChain.hv.toFixed(1)}%` : "—"}
                 />
                 <KpiPair
                   label={t.pcr}
-                  value={optionChain ? optionChain.pcr.toFixed(2) : "—"}
+                  value={optionChain?.pcr != null ? optionChain.pcr.toFixed(2) : "—"}
                 />
               </>
             )}
             <KpiPair
               label={t.impliedVol}
-              value={quote ? `${quote.impliedVol.toFixed(1)}%` : "—"}
+              value={quote?.impliedVol != null ? `${quote.impliedVol.toFixed(1)}%` : "—"}
               valueClass="text-[var(--color-gold)]"
             />
             <KpiPair
@@ -574,11 +601,11 @@ export const ChartPanel: React.FC = () => {
         </div>
 
         {/* Prominent View Switcher: K线图表 | 期权链 [T型] */}
-        <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-xs p-0.5 shrink-0">
+        <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[6px] p-0.5 gap-0.5 shrink-0">
           <button
             type="button"
             onClick={() => setCenterView("chart")}
-            className={`flex items-center gap-1 px-2.5 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap ${
+            className={`flex items-center gap-1.5 px-3 h-8 text-[12px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap ${
               centerView === "chart"
                 ? "bg-[var(--bg-panel)] text-[var(--text-primary)] border border-[var(--border-strong)]"
                 : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
@@ -589,45 +616,35 @@ export const ChartPanel: React.FC = () => {
           </button>
           <button
             type="button"
-            onClick={() => setCenterView("options")}
-            title={`${t.viewOptions} (${mac ? "⌘O" : "Ctrl+O"})`}
-            className={`flex items-center gap-1 px-2.5 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap ${
-              centerView === "options"
-                ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border border-[var(--color-gold)]"
-                : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
-            }`}
+            onClick={() => void openOptionsWindow(activeSymbol)}
+            title={`${t.optionsModalTitle} (${mac ? "⌘O" : "Ctrl+O"})`}
+            className="flex items-center gap-1.5 px-3 h-8 text-[12px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap text-[var(--color-gold)] hover:bg-[var(--color-gold-soft)] border border-transparent"
           >
             <Table2 className="h-3.5 w-3.5" />
             <span>{t.viewOptions}</span>
-            <span
-              className={`px-1 text-[9px] rounded-xs font-bold ${
-                centerView === "options"
-                  ? "bg-black/20 text-[var(--color-gold-ink)]"
-                  : "bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
-              }`}
-            >
+            <span className="px-1.5 py-0.25 text-[10px] rounded-xs font-bold bg-[var(--color-gold-soft)] text-[var(--color-gold)]">
               {t.tQuoteBadge}
             </span>
           </button>
         </div>
       </div>
 
-      {/* Sub-view 1: K-Line Chart with Toolbar + 36px Left Drawing Rail */}
+      {/* Sub-view 1: K-Line Chart with Toolbar + 44px Left Drawing Rail */}
       <div
         className={`flex-1 min-h-0 flex-col overflow-hidden ${
           centerView === "chart" ? "flex" : "hidden"
         }`}
       >
         {/* Chart Timeframe & Indicator Bar */}
-        <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)]/80 px-2.5 gap-2">
-          <div className="flex items-center gap-1.5">
-            <div className="flex items-center gap-0.5">
+        <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)]/80 px-3.5 gap-2">
+          <div className="flex items-center gap-2">
+            <div className="flex items-center gap-1">
               {TIMEFRAMES.map((tf) => (
                 <button
                   key={tf.id}
                   type="button"
                   onClick={() => setTimeframe(tf.id)}
-                  className={`px-2 h-6 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs ${
+                  className={`px-2.5 h-7 text-[12px] font-semibold transition-colors cursor-pointer rounded-[4px] ${
                     timeframe === tf.id
                       ? "bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/50"
                       : "text-[var(--text-secondary)] hover:text-[var(--text-primary)] border border-transparent"
@@ -638,12 +655,12 @@ export const ChartPanel: React.FC = () => {
               ))}
             </div>
 
-            <div className="h-3.5 w-px bg-[var(--border-hairline)] mx-1" />
+            <div className="h-4 w-px bg-[var(--border-hairline)] mx-1" />
 
             <button
               type="button"
               onClick={() => toggleIndicator("ma")}
-              className={`px-2 h-6 text-[11px] font-semibold border transition-colors cursor-pointer rounded-xs ${
+              className={`px-2.5 h-7 text-[12px] font-semibold border transition-colors cursor-pointer rounded-[4px] ${
                 indicators.ma
                   ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
                   : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-muted)]"
@@ -654,7 +671,7 @@ export const ChartPanel: React.FC = () => {
             <button
               type="button"
               onClick={() => toggleIndicator("vol")}
-              className={`px-2 h-6 text-[11px] font-semibold border transition-colors cursor-pointer rounded-xs ${
+              className={`px-2.5 h-7 text-[12px] font-semibold border transition-colors cursor-pointer rounded-[4px] ${
                 indicators.vol
                   ? "border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[var(--text-primary)]"
                   : "border-[var(--border-hairline)] bg-transparent text-[var(--text-muted)]"
@@ -664,34 +681,34 @@ export const ChartPanel: React.FC = () => {
             </button>
           </div>
 
-          <div className="flex items-center gap-2">
-            <span className="hidden xl:inline font-num text-[10px] text-[var(--text-muted)]">
+          <div className="flex items-center gap-2.5">
+            <span className="hidden xl:inline font-num text-[11px] text-[var(--text-muted)]">
               <span className="text-[#f0b90b]">MA(7)</span>{" "}
-              <span className="text-[#3b82f6] ml-1.5">MA(25)</span>{" "}
-              <span className="text-[#a855f7] ml-1.5">MA(99)</span>
+              <span className="text-[#3b82f6] ml-2">MA(25)</span>{" "}
+              <span className="text-[#a855f7] ml-2">MA(99)</span>
             </span>
             <button
               type="button"
               onClick={handleManualReload}
               title={t.refreshSnapshot}
-              className="flex h-6 w-6 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-xs"
+              className="flex h-7 w-7 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[4px]"
             >
-              <RefreshCw className={`h-3 w-3 ${loadingBars ? "animate-spin" : ""}`} />
+              <RefreshCw className={`h-3.5 w-3.5 ${loadingBars ? "animate-spin" : ""}`} />
             </button>
           </div>
         </div>
 
-        {/* Body: 36px Left Drawing Rail + KLineChart Canvas */}
+        {/* Body: 44px Left Drawing Rail + KLineChart Canvas */}
         <div className="flex flex-1 min-h-0 overflow-hidden">
-          <div className="flex w-9 shrink-0 flex-col items-center justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] py-1.5">
-            <div className="flex flex-col items-center gap-1">
+          <div className="flex w-11 shrink-0 flex-col items-center justify-between border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] py-2">
+            <div className="flex flex-col items-center gap-1.5">
               {drawTools.map((tool) => (
                 <button
                   key={tool.id}
                   type="button"
                   title={tool.label}
                   onClick={() => handleSelectDrawTool(tool.id)}
-                  className={`flex h-7 w-7 items-center justify-center rounded-xs transition-colors cursor-pointer ${
+                  className={`flex h-8 w-8 items-center justify-center rounded-[5px] transition-colors cursor-pointer ${
                     activeDrawTool === tool.id
                       ? "bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/50"
                       : "text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--text-primary)] border border-transparent"
@@ -706,9 +723,9 @@ export const ChartPanel: React.FC = () => {
               type="button"
               title={t.clearDrawings}
               onClick={handleClearDrawings}
-              className="flex h-7 w-7 items-center justify-center rounded-xs text-[var(--text-muted)] hover:bg-[var(--color-down-soft)] hover:text-[var(--color-down)] transition-colors cursor-pointer"
+              className="flex h-8 w-8 items-center justify-center rounded-[5px] text-[var(--text-muted)] hover:bg-[var(--color-down-soft)] hover:text-[var(--color-down)] transition-colors cursor-pointer"
             >
-              <Trash2 className="h-3.5 w-3.5" />
+              <Trash2 className="h-4 w-4" />
             </button>
           </div>
 
@@ -717,6 +734,37 @@ export const ChartPanel: React.FC = () => {
             {loadingBars && (
               <div className="pointer-events-none absolute top-2 right-16 px-2 py-0.5 text-[10px] font-num bg-[var(--bg-panel)]/90 border border-[var(--border-hairline)] text-[var(--text-secondary)] rounded-xs">
                 {t.loadingBars}
+              </div>
+            )}
+            {!brokerConnected && (
+              <div className="absolute inset-0 flex items-center justify-center bg-[var(--bg-canvas)]/75 backdrop-blur-[1px]">
+                <div className="flex flex-col items-center gap-3 max-w-sm text-center rounded-[8px] border border-[var(--border-strong)] bg-[var(--bg-panel)] px-6 py-5 shadow-xl">
+                  <div className="text-[13px] font-semibold text-[var(--text-primary)]">
+                    {connecting ? t.connecting : t.chartOfflineTitle}
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 leading-relaxed">
+                    {t.chartOfflineDesc}
+                  </p>
+                  <div className="flex items-center gap-2 pt-1">
+                    <button
+                      type="button"
+                      disabled={connecting}
+                      onClick={() => void connectBroker(ibkrConfig)}
+                      className="h-8 px-4 rounded-[5px] bg-[var(--color-gold)] text-[var(--color-gold-ink)] text-[11px] font-bold cursor-pointer hover:brightness-110 disabled:opacity-50 font-num"
+                    >
+                      {connecting
+                        ? t.connecting
+                        : `${t.connectIbkr} (${ibkrConfig.host}:${ibkrConfig.port})`}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => void openSettingsWindow()}
+                      className="h-8 px-3 rounded-[5px] border border-[var(--border-strong)] bg-[var(--bg-elevated)] text-[11px] font-semibold text-[var(--text-primary)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      {t.openGatewaySettings}
+                    </button>
+                  </div>
+                </div>
               </div>
             )}
           </div>
@@ -742,8 +790,8 @@ const KpiPair: React.FC<KpiPairProps> = ({
   valueClass = "text-[var(--text-primary)]",
   className = "flex",
 }) => (
-  <div className={`${className} flex-col leading-tight shrink-0`}>
-    <span className="text-[9px] text-[var(--text-muted)]">{label}</span>
-    <span className={`font-num text-[11px] font-semibold ${valueClass}`}>{value}</span>
+  <div className={`${className} flex-col leading-snug shrink-0`}>
+    <span className="text-[10px] text-[var(--text-muted)]">{label}</span>
+    <span className={`font-num text-[12px] font-semibold ${valueClass}`}>{value}</span>
   </div>
 );

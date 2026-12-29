@@ -1,103 +1,156 @@
 use std::sync::Arc;
 
-use tauri::State;
+use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
-use crate::broker::ibkr::IbkrBroker;
-use crate::broker::mock::MockBroker;
-use crate::broker::BrokerClient;
 use crate::models::{
-    AccountSnapshot, AppPreferences, Bar, BrokerConfig, BrokerMode, BrokerStatus, LogLevel,
-    MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, Timeframe,
+    AccountSnapshot, AccountSummary, AppPreferences, Bar, BrokerConfig, BrokerMode, BrokerStatus,
+    LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, StorageInfo,
+    SymbolSearchItem, Timeframe,
 };
 use crate::state::AppState;
 
 #[tauri::command]
 pub async fn connect_broker(
-    mode: BrokerMode,
     config: Option<BrokerConfig>,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<BrokerStatus, String> {
-    let effective_config = match config {
-        Some(cfg) => {
-            let _ = state.set_ibkr_config(&cfg);
-            cfg
+    let effective_config = config.unwrap_or_else(|| state.get_ibkr_config());
+    state.connect_ibkr(effective_config).await
+}
+
+#[tauri::command]
+pub async fn disconnect_broker(state: State<'_, Arc<AppState>>) -> Result<BrokerStatus, String> {
+    state.disconnect_current().await
+}
+
+#[tauri::command]
+pub async fn get_broker_status(state: State<'_, Arc<AppState>>) -> Result<BrokerStatus, String> {
+    let broker_opt = state.broker.read().await.clone();
+    match broker_opt {
+        Some(broker) => Ok(broker.status().await),
+        None => {
+            let cfg = state.get_ibkr_config();
+            Ok(BrokerStatus {
+                connected: false,
+                mode: BrokerMode::Ibkr,
+                host: cfg.host,
+                port: cfg.port,
+                client_id: cfg.client_id,
+                message: "未连接 IBKR 网关".to_string(),
+            })
         }
-        None => state.get_ibkr_config(),
-    };
-
-    let prev = state.broker.read().await.clone();
-    let _ = prev.disconnect().await;
-
-    let watchlist = state.db.get_watchlist().unwrap_or_default();
-
-    let next_broker: Arc<dyn BrokerClient> = match mode {
-        BrokerMode::Mock => MockBroker::start(state.events.clone(), watchlist.clone()),
-        BrokerMode::Ibkr => {
-            match IbkrBroker::connect(effective_config.clone(), state.events.clone()).await {
-                Ok(ibkr) => ibkr,
-                Err(err) => {
-                    let failed_status = BrokerStatus {
-                        connected: false,
-                        mode: BrokerMode::Ibkr,
-                        host: effective_config.host,
-                        port: effective_config.port,
-                        client_id: effective_config.client_id,
-                        message: err.clone(),
-                    };
-                    state.events.emit_status(&failed_status);
-                    return Err(err);
-                }
-            }
-        }
-    };
-
-    {
-        let mut guard = state.broker.write().await;
-        *guard = next_broker.clone();
     }
-
-    let _ = next_broker.subscribe_quotes(watchlist).await;
-    Ok(next_broker.status().await)
 }
 
 #[tauri::command]
-pub async fn disconnect_broker(state: State<'_, AppState>) -> Result<BrokerStatus, String> {
-    let broker = state.broker.read().await.clone();
-    broker.disconnect().await?;
-    Ok(broker.status().await)
-}
-
-#[tauri::command]
-pub async fn get_broker_status(state: State<'_, AppState>) -> Result<BrokerStatus, String> {
-    let broker = state.broker.read().await.clone();
-    Ok(broker.status().await)
-}
-
-#[tauri::command]
-pub async fn get_broker_config(state: State<'_, AppState>) -> Result<BrokerConfig, String> {
+pub async fn get_broker_config(state: State<'_, Arc<AppState>>) -> Result<BrokerConfig, String> {
     Ok(state.get_ibkr_config())
 }
 
 #[tauri::command]
-pub async fn get_app_preferences(state: State<'_, AppState>) -> Result<AppPreferences, String> {
+pub async fn get_app_preferences(
+    state: State<'_, Arc<AppState>>,
+) -> Result<AppPreferences, String> {
     Ok(state.get_preferences())
 }
 
 #[tauri::command]
 pub async fn save_app_preferences(
     prefs: AppPreferences,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    state.save_preferences(&prefs)
+    let prev = state.get_preferences();
+    state.save_preferences(&prefs)?;
+    state.events.emit_preferences(&prefs);
+    if prev.market_data_mode != prefs.market_data_mode {
+        if let Some(broker) = state.broker.read().await.clone() {
+            let _ = broker.set_market_data_mode(&prefs.market_data_mode).await;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
-pub async fn get_watchlist(state: State<'_, AppState>) -> Result<Vec<String>, String> {
+pub async fn open_child_window(
+    app: AppHandle,
+    kind: String,
+    symbol: Option<String>,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let label = match kind.as_str() {
+        "settings" => "settings",
+        "options" => "options",
+        _ => return Err(format!("Unknown window kind: {}", kind)),
+    };
+
+    let clean_symbol = symbol
+        .map(|s| s.trim().to_uppercase())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| state.get_preferences().active_symbol);
+
+    if let Some(existing) = app.get_webview_window(label) {
+        let _ = existing.unminimize();
+        let _ = existing.show();
+        let _ = existing.set_focus();
+        if label == "options" && !clean_symbol.is_empty() {
+            state.events.emit_options_symbol(&clean_symbol);
+        }
+        return Ok(());
+    }
+
+    match label {
+        "settings" => {
+            WebviewWindowBuilder::new(
+                &app,
+                "settings",
+                WebviewUrl::App("index.html?window=settings".into()),
+            )
+            .title("系统设置 · IBKR 桌面端")
+            .inner_size(840.0, 588.0)
+            .min_inner_size(700.0, 480.0)
+            .resizable(true)
+            .decorations(false)
+            .transparent(true)
+            .shadow(true)
+            .center()
+            .build()
+            .map_err(|e| format!("无法打开系统设置窗口: {}", e))?;
+        }
+        "options" => {
+            let url = format!("index.html?window=options&symbol={}", clean_symbol);
+            WebviewWindowBuilder::new(&app, "options", WebviewUrl::App(url.into()))
+                .title(format!("期权链 (T型) · {}", clean_symbol))
+                .inner_size(1340.0, 820.0)
+                .min_inner_size(1020.0, 620.0)
+                .resizable(true)
+                .decorations(false)
+                .transparent(true)
+                .shadow(true)
+                .center()
+                .build()
+                .map_err(|e| format!("无法打开期权链窗口: {}", e))?;
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn get_storage_info(state: State<'_, Arc<AppState>>) -> Result<StorageInfo, String> {
+    state.db.get_storage_info()
+}
+
+#[tauri::command]
+pub async fn get_watchlist(state: State<'_, Arc<AppState>>) -> Result<Vec<String>, String> {
     state.db.get_watchlist()
 }
 
 #[tauri::command]
-pub async fn add_symbol(symbol: String, state: State<'_, AppState>) -> Result<Vec<String>, String> {
+pub async fn add_symbol(
+    symbol: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<String>, String> {
     let normalized = symbol.trim().to_uppercase();
     if normalized.is_empty() || normalized.len() > 12 {
         return Err("请输入有效的美股代码（如 AAPL、NVDA）".to_string());
@@ -110,12 +163,14 @@ pub async fn add_symbol(symbol: String, state: State<'_, AppState>) -> Result<Ve
     }
 
     let updated = state.db.add_symbol(&normalized)?;
-    let broker = state.broker.read().await.clone();
-    let _ = broker.subscribe_quotes(updated.clone()).await;
+    state.events.emit_watchlist(&updated);
+    if let Some(broker) = state.broker.read().await.clone() {
+        let _ = broker.subscribe_quotes(updated.clone()).await;
+    }
     state.events.emit_log(
         LogLevel::Info,
         "Watchlist",
-        format!("已将 {} 保存至 SQLite 自选股并订阅实时行情。", normalized),
+        format!("已将 {} 保存至 SQLite 自选股并订阅 IBKR 行情。", normalized),
     );
     Ok(updated)
 }
@@ -123,12 +178,14 @@ pub async fn add_symbol(symbol: String, state: State<'_, AppState>) -> Result<Ve
 #[tauri::command]
 pub async fn remove_symbol(
     symbol: String,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<String>, String> {
     let normalized = symbol.trim().to_uppercase();
     let updated = state.db.remove_symbol(&normalized)?;
-    let broker = state.broker.read().await.clone();
-    let _ = broker.subscribe_quotes(updated.clone()).await;
+    state.events.emit_watchlist(&updated);
+    if let Some(broker) = state.broker.read().await.clone() {
+        let _ = broker.subscribe_quotes(updated.clone()).await;
+    }
     state.events.emit_log(
         LogLevel::Info,
         "Watchlist",
@@ -138,11 +195,24 @@ pub async fn remove_symbol(
 }
 
 #[tauri::command]
+pub async fn search_symbols(
+    query: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<SymbolSearchItem>, String> {
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Ok(Vec::new());
+    };
+    broker.search_symbols(&query).await
+}
+
+#[tauri::command]
 pub async fn subscribe_quotes(
     symbols: Vec<String>,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
-    let broker = state.broker.read().await.clone();
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Ok(());
+    };
     broker.subscribe_quotes(symbols).await
 }
 
@@ -150,9 +220,11 @@ pub async fn subscribe_quotes(
 pub async fn fetch_bars(
     symbol: String,
     timeframe: Timeframe,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<Vec<Bar>, String> {
-    let broker = state.broker.read().await.clone();
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Ok(Vec::new());
+    };
     broker.fetch_bars(&symbol, timeframe).await
 }
 
@@ -160,37 +232,76 @@ pub async fn fetch_bars(
 pub async fn fetch_option_chain(
     symbol: String,
     expiry: Option<String>,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<OptionChainSnapshot, String> {
-    let broker = state.broker.read().await.clone();
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Err("未连接 IBKR 网关，无法拉取真实期权链数据".to_string());
+    };
     broker.fetch_option_chain(&symbol, expiry).await
 }
 
 #[tauri::command]
-pub async fn get_macro_tickers(state: State<'_, AppState>) -> Result<Vec<MacroTicker>, String> {
-    let broker = state.broker.read().await.clone();
+pub async fn get_macro_tickers(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<MacroTicker>, String> {
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Ok(Vec::new());
+    };
     broker.get_macro_tickers().await
 }
 
 #[tauri::command]
 pub async fn place_order(
     req: OrderRequest,
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<OpenOrder, String> {
-    let broker = state.broker.read().await.clone();
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Err("未连接 IBKR 网关，无法提交委托".to_string());
+    };
+
+    let prefs = state.get_preferences();
+    let ref_price = req.limit_price.or(req.stop_price).unwrap_or(0.0);
+    let multiplier = req
+        .option_contract
+        .as_ref()
+        .map(|o| o.multiplier.max(1) as f64)
+        .unwrap_or(1.0);
+    if ref_price > 0.0 {
+        let notional = req.quantity * ref_price * multiplier;
+        if notional > prefs.max_order_notional {
+            let msg = format!(
+                "风控拦截：预估委托金额 ${:.2} 超过单笔风控上限 ${:.2}（可在「系统设置 → 交易与风控」调整）",
+                notional, prefs.max_order_notional
+            );
+            state.events.emit_log(LogLevel::Error, "RiskGuard", &msg);
+            return Err(msg);
+        }
+    }
+
     broker.place_order(req).await
 }
 
 #[tauri::command]
-pub async fn cancel_order(order_id: i32, state: State<'_, AppState>) -> Result<(), String> {
-    let broker = state.broker.read().await.clone();
+pub async fn cancel_order(
+    order_id: i32,
+    state: State<'_, Arc<AppState>>,
+) -> Result<(), String> {
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Err("未连接 IBKR 网关，无法撤单".to_string());
+    };
     broker.cancel_order(order_id).await
 }
 
 #[tauri::command]
 pub async fn get_account_snapshot(
-    state: State<'_, AppState>,
+    state: State<'_, Arc<AppState>>,
 ) -> Result<AccountSnapshot, String> {
-    let broker = state.broker.read().await.clone();
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Ok(AccountSnapshot {
+            account: AccountSummary::default(),
+            positions: Vec::new(),
+            open_orders: Vec::new(),
+        });
+    };
     broker.get_account_snapshot().await
 }

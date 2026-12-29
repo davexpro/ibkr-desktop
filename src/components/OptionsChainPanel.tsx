@@ -7,10 +7,15 @@ import type { OptionLegQuote } from "../types/trading";
 
 interface OptionsChainPanelProps {
   compact?: boolean;
+  selectIntoMainTicket?: boolean;
 }
 
-export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = false }) => {
+export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
+  compact = false,
+  selectIntoMainTicket = true,
+}) => {
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
+  const connected = useTradingStore((s) => s.status.connected);
   const optionChain = useTradingStore((s) => s.optionChain);
   const loading = useTradingStore((s) => s.optionChainLoading);
   const selectedOption = useTradingStore((s) => s.selectedOption);
@@ -18,7 +23,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
   const loadOptionChain = useTradingStore((s) => s.loadOptionChain);
   const selectOptionContract = useTradingStore((s) => s.selectOptionContract);
 
-  const [nearOnly, setNearOnly] = useState(true);
+  const [nearOnly, setNearOnly] = useState(false);
   const [liquidOnly, setLiquidOnly] = useState(false);
   const [showGreeks, setShowGreeks] = useState(!compact);
 
@@ -54,13 +59,28 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
   }, [optionChain, visibleRows]);
 
   const handleSelectLeg = (leg: OptionLegQuote) => {
-    selectOptionContract(leg, true);
+    selectOptionContract(leg, selectIntoMainTicket);
   };
 
   if (!optionChain) {
     return (
-      <div className="flex flex-1 items-center justify-center bg-[var(--bg-canvas)] text-[var(--text-muted)] text-[11px]">
-        {loading ? `${t.viewOptions}...` : t.selectOptionHint}
+      <div className="flex flex-1 flex-col items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[var(--text-muted)] text-[12px]">
+        <span>
+          {!connected
+            ? t.chartOfflineTitle
+            : loading
+              ? `${t.viewOptions}...`
+              : t.selectOptionHint}
+        </span>
+        {connected && !loading && (
+          <button
+            type="button"
+            onClick={() => void loadOptionChain(activeSymbol, null)}
+            className="h-7 px-3 rounded-[5px] border border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[11px] font-semibold text-[var(--color-gold)] cursor-pointer hover:brightness-110"
+          >
+            {t.refreshSnapshot} {activeSymbol}
+          </button>
+        )}
       </div>
     );
   }
@@ -68,8 +88,8 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
   return (
     <div className="flex flex-1 min-h-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
       {/* Expiry Date Strip + Filters */}
-      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5 py-1.5 overflow-x-auto">
-        <div className="flex items-center gap-1 shrink-0">
+      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5 overflow-x-auto">
+        <div className="flex items-center gap-1.5 shrink-0">
           {optionChain.expiries.map((exp) => {
             const active = exp.expiry === optionChain.selectedExpiry;
             return (
@@ -77,7 +97,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
                 key={exp.expiry}
                 type="button"
                 onClick={() => loadOptionChain(activeSymbol, exp.expiry)}
-                className={`px-2 py-0.5 font-num text-[11px] font-semibold transition-colors cursor-pointer rounded-xs whitespace-nowrap border ${
+                className={`h-7 px-2.5 font-num text-[11px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap border ${
                   active
                     ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border-[var(--color-gold)]"
                     : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-hairline)] hover:text-[var(--text-primary)]"
@@ -89,11 +109,11 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
           })}
         </div>
 
-        <div className="flex items-center gap-1 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0">
           <button
             type="button"
             onClick={() => setNearOnly((v) => !v)}
-            className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+            className={`h-7 px-2.5 text-[11px] font-medium border rounded-[4px] cursor-pointer ${
               nearOnly
                 ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
                 : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
@@ -104,7 +124,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
           <button
             type="button"
             onClick={() => setLiquidOnly((v) => !v)}
-            className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+            className={`h-7 px-2.5 text-[11px] font-medium border rounded-[4px] cursor-pointer ${
               liquidOnly
                 ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
                 : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
@@ -116,7 +136,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
             <button
               type="button"
               onClick={() => setShowGreeks((v) => !v)}
-              className={`px-2 py-0.5 text-[10px] font-medium border rounded-xs cursor-pointer ${
+              className={`h-7 px-2.5 text-[11px] font-medium border rounded-[4px] cursor-pointer ${
                 showGreeks
                   ? "border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
                   : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)]"
@@ -129,54 +149,54 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
             type="button"
             onClick={() => loadOptionChain(activeSymbol, optionChain.selectedExpiry)}
             title={t.refreshSnapshot}
-            className="flex h-5 w-5 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-xs"
+            className="flex h-7 w-7 items-center justify-center border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[4px]"
           >
-            <RefreshCw className={`h-3 w-3 ${loading ? "animate-spin" : ""}`} />
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
           </button>
         </div>
       </div>
 
       {/* T-Shaped Options Chain Table */}
       <div className="flex-1 overflow-auto terminal-scroll">
-        <table className="w-full border-collapse text-right font-num text-[11px]">
+        <table className="w-full border-collapse text-right font-num text-[12px]">
           <thead className="sticky top-0 z-10">
-            <tr className="border-b border-[var(--border-hairline)] text-[10px] font-semibold">
+            <tr className="border-b border-[var(--border-hairline)] text-[11px] font-semibold">
               <th
                 colSpan={showGreeks ? 7 : 5}
-                className="bg-[var(--color-up-soft)] text-[var(--color-up)] text-center py-1 border-r border-[var(--border-hairline)]"
+                className="bg-[var(--color-up-soft)] text-[var(--color-up)] text-center py-2 border-r border-[var(--border-hairline)]"
               >
                 {t.callsHeader}
               </th>
-              <th className="bg-[var(--bg-elevated)] text-[var(--color-gold)] text-center py-1 px-2 border-r border-[var(--border-hairline)]">
+              <th className="bg-[var(--bg-elevated)] text-[var(--color-gold)] text-center py-2 px-3 border-r border-[var(--border-hairline)]">
                 {t.strikeHeader}
               </th>
               <th
                 colSpan={showGreeks ? 7 : 5}
-                className="bg-[var(--color-down-soft)] text-[var(--color-down)] text-center py-1"
+                className="bg-[var(--color-down-soft)] text-[var(--color-down)] text-center py-2"
               >
                 {t.putsHeader}
               </th>
             </tr>
-            <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[10px] text-[var(--text-muted)]">
-              {showGreeks && <th className="px-2 py-1 font-normal">{t.optDelta}</th>}
-              {showGreeks && <th className="px-2 py-1 font-normal">{t.optIv}</th>}
-              <th className="px-2 py-1 font-normal">{t.optOi}</th>
-              <th className="px-2 py-1 font-normal">{t.optVol}</th>
-              <th className="px-2 py-1 font-normal">{t.optBid}</th>
-              <th className="px-2 py-1 font-normal">{t.optAsk}</th>
-              <th className="px-2 py-1 font-normal border-r border-[var(--border-hairline)]">
+            <tr className="border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] text-[11px] text-[var(--text-muted)]">
+              {showGreeks && <th className="px-2.5 py-2 font-normal">{t.optDelta}</th>}
+              {showGreeks && <th className="px-2.5 py-2 font-normal">{t.optIv}</th>}
+              <th className="px-2.5 py-2 font-normal">{t.optOi}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optVol}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optBid}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optAsk}</th>
+              <th className="px-2.5 py-2 font-normal border-r border-[var(--border-hairline)]">
                 {t.optLast}
               </th>
-              <th className="px-2 py-1 font-normal text-center bg-[var(--bg-elevated)] border-r border-[var(--border-hairline)]">
+              <th className="px-2.5 py-2 font-normal text-center bg-[var(--bg-elevated)] border-r border-[var(--border-hairline)]">
                 USD
               </th>
-              <th className="px-2 py-1 font-normal">{t.optLast}</th>
-              <th className="px-2 py-1 font-normal">{t.optBid}</th>
-              <th className="px-2 py-1 font-normal">{t.optAsk}</th>
-              <th className="px-2 py-1 font-normal">{t.optVol}</th>
-              <th className="px-2 py-1 font-normal">{t.optOi}</th>
-              {showGreeks && <th className="px-2 py-1 font-normal">{t.optIv}</th>}
-              {showGreeks && <th className="px-2 py-1 font-normal">{t.optDelta}</th>}
+              <th className="px-2.5 py-2 font-normal">{t.optLast}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optBid}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optAsk}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optVol}</th>
+              <th className="px-2.5 py-2 font-normal">{t.optOi}</th>
+              {showGreeks && <th className="px-2.5 py-2 font-normal">{t.optIv}</th>}
+              {showGreeks && <th className="px-2.5 py-2 font-normal">{t.optDelta}</th>}
             </tr>
           </thead>
 
@@ -201,7 +221,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
                     <tr className="bg-[var(--color-gold-soft)] border-y border-[var(--color-gold)]/50">
                       <td
                         colSpan={showGreeks ? 15 : 11}
-                        className="py-1 text-center text-[10px] font-semibold text-[var(--color-gold)]"
+                        className="py-1.5 text-center text-[11px] font-semibold text-[var(--color-gold)]"
                       >
                         {t.spotDividerPrefix} {formatPrice(optionChain.underlyingPrice)} ·{" "}
                         <span className="text-[var(--text-secondary)] font-normal">
@@ -215,57 +235,61 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
                     {showGreeks && (
                       <td
                         onClick={() => handleSelectLeg(row.call)}
-                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
+                        className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
                           callSelected ? "text-[var(--color-gold)] font-bold" : "text-[var(--text-secondary)]"
                         }`}
                       >
-                        {row.call.delta >= 0 ? `+${row.call.delta.toFixed(2)}` : row.call.delta.toFixed(2)}
+                        {row.call.delta != null
+                          ? row.call.delta >= 0
+                            ? `+${row.call.delta.toFixed(2)}`
+                            : row.call.delta.toFixed(2)
+                          : "—"}
                       </td>
                     )}
                     {showGreeks && (
                       <td
                         onClick={() => handleSelectLeg(row.call)}
-                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
+                        className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} ${
                           callSelected ? "text-[var(--color-gold)]" : "text-[var(--text-secondary)]"
                         }`}
                       >
-                        {row.call.iv.toFixed(1)}%
+                        {row.call.iv != null ? `${row.call.iv.toFixed(1)}%` : "—"}
                       </td>
                     )}
                     <td
                       onClick={() => handleSelectLeg(row.call)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-secondary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-secondary)]`}
                     >
-                      {formatVolume(row.call.openInterest)}
+                      {row.call.openInterest > 0 ? formatVolume(row.call.openInterest) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.call)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-primary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--text-primary)]`}
                     >
-                      {formatVolume(row.call.volume)}
+                      {row.call.volume > 0 ? formatVolume(row.call.volume) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.call)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
                     >
-                      {formatPrice(row.call.bid)}
+                      {row.call.bid > 0 ? formatPrice(row.call.bid) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.call)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${callBg} text-[var(--color-up)]`}
                     >
-                      {formatPrice(row.call.ask)}
+                      {row.call.ask > 0 ? formatPrice(row.call.ask) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.call)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold border-r border-[var(--border-hairline)] ${callBg} text-[var(--text-primary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold border-r border-[var(--border-hairline)] ${callBg} text-[var(--text-primary)]`}
                     >
-                      {formatPrice(row.call.last)}
+                      {row.call.last > 0 ? formatPrice(row.call.last) : "—"}
                     </td>
 
                     {/* Center Strike Spine */}
                     <td
-                      className={`px-2.5 py-1.5 text-center font-bold border-r border-[var(--border-hairline)] ${
+                      className={`px-3 py-2 text-center font-bold border-r border-[var(--border-hairline)] ${
                         callSelected || putSelected
                           ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
                           : "bg-[var(--bg-elevated)] text-[var(--text-primary)]"
@@ -277,52 +301,52 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({ compact = 
                     {/* PUT side cells */}
                     <td
                       onClick={() => handleSelectLeg(row.put)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold ${putBg} text-[var(--text-primary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] font-semibold ${putBg} text-[var(--text-primary)]`}
                     >
-                      {formatPrice(row.put.last)}
+                      {row.put.last > 0 ? formatPrice(row.put.last) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.put)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
                     >
-                      {formatPrice(row.put.bid)}
+                      {row.put.bid > 0 ? formatPrice(row.put.bid) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.put)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--color-down)]`}
                     >
-                      {formatPrice(row.put.ask)}
+                      {row.put.ask > 0 ? formatPrice(row.put.ask) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.put)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-primary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-primary)]`}
                     >
-                      {formatVolume(row.put.volume)}
+                      {row.put.volume > 0 ? formatVolume(row.put.volume) : "—"}
                     </td>
                     <td
                       onClick={() => handleSelectLeg(row.put)}
-                      className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-secondary)]`}
+                      className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} text-[var(--text-secondary)]`}
                     >
-                      {formatVolume(row.put.openInterest)}
+                      {row.put.openInterest > 0 ? formatVolume(row.put.openInterest) : "—"}
                     </td>
                     {showGreeks && (
                       <td
                         onClick={() => handleSelectLeg(row.put)}
-                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
+                        className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
                           putSelected ? "text-[var(--color-gold)]" : "text-[var(--text-secondary)]"
                         }`}
                       >
-                        {row.put.iv.toFixed(1)}%
+                        {row.put.iv != null ? `${row.put.iv.toFixed(1)}%` : "—"}
                       </td>
                     )}
                     {showGreeks && (
                       <td
                         onClick={() => handleSelectLeg(row.put)}
-                        className={`px-2 py-1.5 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
+                        className={`px-2.5 py-2 cursor-pointer hover:bg-[var(--bg-hover)] ${putBg} ${
                           putSelected ? "text-[var(--color-gold)] font-bold" : "text-[var(--text-secondary)]"
                         }`}
                       >
-                        {row.put.delta.toFixed(2)}
+                        {row.put.delta != null ? row.put.delta.toFixed(2) : "—"}
                       </td>
                     )}
                   </tr>

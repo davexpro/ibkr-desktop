@@ -1,9 +1,9 @@
 import React, { useEffect, useState } from "react";
-import { ArrowUpRight, Minus, Plus } from "lucide-react";
+import { AlertTriangle, ArrowUpRight, Minus, Plus } from "lucide-react";
 import { formatCurrency, formatPrice, formatQty } from "../lib/format";
 import { getDict } from "../lib/i18n";
 import { useTradingStore } from "../store/useTradingStore";
-import type { OrderSide, OrderType } from "../types/trading";
+import type { OrderSide, OrderType, TimeInForceKind } from "../types/trading";
 import { ResizeHandle } from "./ResizeHandle";
 
 export const OrderTicket: React.FC = () => {
@@ -22,9 +22,14 @@ export const OrderTicket: React.FC = () => {
   const presetPrice = useTradingStore((s) => s.ticketPresetPrice);
   const presetSide = useTradingStore((s) => s.ticketPresetSide);
   const presetRev = useTradingStore((s) => s.ticketPresetRevision);
+  const defaultOrderQty = useTradingStore((s) => s.defaultOrderQty);
+  const defaultTif = useTradingStore((s) => s.defaultTif);
+  const defaultOutsideRth = useTradingStore((s) => s.defaultOutsideRth);
+  const confirmBeforeOrder = useTradingStore((s) => s.confirmBeforeOrder);
+  const maxOrderNotional = useTradingStore((s) => s.maxOrderNotional);
 
   const setTicketAssetMode = useTradingStore((s) => s.setTicketAssetMode);
-  const setCenterView = useTradingStore((s) => s.setCenterView);
+  const openOptionsWindow = useTradingStore((s) => s.openOptionsWindow);
   const placeOrder = useTradingStore((s) => s.placeOrder);
 
   const t = getDict(language);
@@ -32,18 +37,31 @@ export const OrderTicket: React.FC = () => {
 
   const [side, setSide] = useState<OrderSide>("BUY");
   const [orderType, setOrderType] = useState<OrderType>("LMT");
+  const [tif, setTif] = useState<TimeInForceKind>(defaultTif);
   const [priceInput, setPriceInput] = useState<string>("");
   const [stopInput, setStopInput] = useState<string>("");
-  const [qtyInput, setQtyInput] = useState<string>("100");
+  const [qtyInput, setQtyInput] = useState<string>(String(defaultOrderQty));
   const [sliderPct, setSliderPct] = useState<number>(25);
-  const [outsideRth, setOutsideRth] = useState<boolean>(true);
+  const [outsideRth, setOutsideRth] = useState<boolean>(defaultOutsideRth);
   const [submitting, setSubmitting] = useState<boolean>(false);
+  const [awaitingConfirm, setAwaitingConfirm] = useState<boolean>(false);
 
   const currentPos = positions.find((p) => !p.isOption && p.symbol === activeSymbol);
   const heldQty = Math.abs(currentPos?.quantity ?? 0);
+  const isFuture = !isOptMode && (quote?.secType === "FUT" || currentPos?.secType === "FUT");
+
+  // Sync defaults when user updates SettingsModal preferences
+  useEffect(() => {
+    setTif(defaultTif);
+    setOutsideRth(defaultOutsideRth);
+    if (!isOptMode && !isFuture) {
+      setQtyInput(String(defaultOrderQty));
+    }
+  }, [defaultOrderQty, defaultTif, defaultOutsideRth, isOptMode, isFuture]);
 
   // Sync limit/stop price cleanly on symbol or contract mode switch
   useEffect(() => {
+    setAwaitingConfirm(false);
     if (isOptMode && selectedOption) {
       const px = selectedOption.ask > 0 ? selectedOption.ask : selectedOption.last;
       setPriceInput(px.toFixed(2));
@@ -52,16 +70,21 @@ export const OrderTicket: React.FC = () => {
       setSliderPct(25);
     } else {
       const q = useTradingStore.getState().quotes[activeSymbol];
+      const pos = useTradingStore
+        .getState()
+        .positions.find((p) => !p.isOption && p.symbol === activeSymbol);
+      const isFutSym = q?.secType === "FUT" || pos?.secType === "FUT";
       if (q && q.last > 0) {
         setPriceInput(q.last.toFixed(2));
         setStopInput((q.last * 1.005).toFixed(2));
       } else {
         setPriceInput("");
       }
-      setQtyInput("100");
+      // Safety default: 1 contract for Futures instead of 100 equity shares
+      setQtyInput(isFutSym ? "1" : String(useTradingStore.getState().defaultOrderQty || 100));
       setSliderPct(25);
     }
-  }, [activeSymbol, isOptMode, selectedOption?.contractKey]);
+  }, [activeSymbol, isOptMode, selectedOption?.contractKey, isFuture]);
 
   // Fill initial quote once it arrives
   useEffect(() => {
@@ -85,7 +108,10 @@ export const OrderTicket: React.FC = () => {
   const activeAsk = isOptMode ? (selectedOption?.ask ?? 0) : (quote?.ask ?? 0);
   const activeAskSize = isOptMode ? (selectedOption?.askSize ?? 0) : (quote?.askSize ?? 0);
   const activeLast = isOptMode ? (selectedOption?.last ?? 0) : (quote?.last ?? 0);
-  const multiplier = isOptMode ? 100 : 1;
+  const multiplier = isOptMode
+    ? 100
+    : Math.max(1, quote?.multiplier ?? currentPos?.multiplier ?? 1);
+  const unitLabel = isOptMode ? t.contractUnit : isFuture ? t.futureUnit : t.shareUnit;
 
   const parsedPrice = Number.parseFloat(priceInput);
   const parsedStop = Number.parseFloat(stopInput);
@@ -108,8 +134,10 @@ export const OrderTicket: React.FC = () => {
     Number.isFinite(parsedQty) && parsedQty > 0 && effectivePrice > 0
       ? parsedQty * effectivePrice * multiplier
       : 0;
+  const exceedsRiskCap = estimatedAmount > maxOrderNotional;
 
   const stepPrice = (delta: number) => {
+    setAwaitingConfirm(false);
     if (orderType === "STP") {
       const base = Number.isFinite(parsedStop) ? parsedStop : activeLast;
       setStopInput(Math.max(0.01, base + delta).toFixed(2));
@@ -121,6 +149,7 @@ export const OrderTicket: React.FC = () => {
   };
 
   const applyQuickPrice = (target: "bid" | "mid" | "ask") => {
+    setAwaitingConfirm(false);
     let val = activeLast;
     if (target === "bid" && activeBid > 0) val = activeBid;
     if (target === "ask" && activeAsk > 0) val = activeAsk;
@@ -138,6 +167,7 @@ export const OrderTicket: React.FC = () => {
 
   const handleSliderChange = (pct: number) => {
     setSliderPct(pct);
+    setAwaitingConfirm(false);
     if (pct <= 0) {
       setQtyInput("1");
       return;
@@ -154,18 +184,18 @@ export const OrderTicket: React.FC = () => {
     setQtyInput(String(Math.min(target, isOptMode ? 500 : 10000)));
   };
 
-  const handleSubmit = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const executeOrder = async () => {
     if (submitting || !connected) return;
     if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
     if (orderType === "LMT" && (!Number.isFinite(parsedPrice) || parsedPrice <= 0)) return;
     if (orderType === "STP" && (!Number.isFinite(parsedStop) || parsedStop <= 0)) return;
     if (isOptMode && !selectedOption) {
-      setCenterView("options");
+      void openOptionsWindow(activeSymbol);
       return;
     }
 
     setSubmitting(true);
+    setAwaitingConfirm(false);
     try {
       await placeOrder({
         symbol: activeSymbol,
@@ -174,7 +204,8 @@ export const OrderTicket: React.FC = () => {
         quantity: parsedQty,
         limitPrice: orderType === "LMT" ? parsedPrice : null,
         stopPrice: orderType === "STP" ? parsedStop : null,
-        outsideRth,
+        tif,
+        outsideRth: orderType === "MKT" || isOptMode ? false : outsideRth,
         optionContract:
           isOptMode && selectedOption
             ? {
@@ -192,6 +223,23 @@ export const OrderTicket: React.FC = () => {
     } finally {
       setSubmitting(false);
     }
+  };
+
+  const handleSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (submitting || !connected) return;
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
+    if (orderType === "LMT" && (!Number.isFinite(parsedPrice) || parsedPrice <= 0)) return;
+    if (orderType === "STP" && (!Number.isFinite(parsedStop) || parsedStop <= 0)) return;
+    if (isOptMode && !selectedOption) {
+      void openOptionsWindow(activeSymbol);
+      return;
+    }
+    if (confirmBeforeOrder && !awaitingConfirm) {
+      setAwaitingConfirm(true);
+      return;
+    }
+    await executeOrder();
   };
 
   const isBuy = side === "BUY";
@@ -216,7 +264,7 @@ export const OrderTicket: React.FC = () => {
       return `${actionText} ${qtyText} ${t.contractUnit} ${selectedOption.symbol} ${selectedOption.strike.toFixed(0)}${rightCh}`;
     }
     const actionText = isBuy ? t.buy : t.sell;
-    return `${actionText} ${activeSymbol} · ${qtyText} ${t.shareUnit}`;
+    return `${actionText} ${activeSymbol} · ${qtyText} ${unitLabel}`;
   })();
 
   return (
@@ -225,11 +273,11 @@ export const OrderTicket: React.FC = () => {
       className="flex shrink-0 flex-col bg-[var(--bg-panel)] overflow-hidden"
     >
       {/* Top Asset Mode Switch: 正股交易 | 期权选约 ↗ */}
-      <div className="grid grid-cols-2 h-8 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 gap-0.5">
+      <div className="grid grid-cols-2 h-13 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2 gap-1.5">
         <button
           type="button"
           onClick={() => setTicketAssetMode("stock")}
-          className={`text-[11px] font-semibold transition-colors cursor-pointer rounded-xs ${
+          className={`text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] ${
             !isOptMode
               ? "bg-[var(--bg-panel)] text-[var(--text-primary)] border border-[var(--border-strong)]"
               : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
@@ -239,18 +287,15 @@ export const OrderTicket: React.FC = () => {
         </button>
         <button
           type="button"
-          onClick={() => {
-            setTicketAssetMode("option");
-            setCenterView("options");
-          }}
-          className={`flex items-center justify-center gap-0.5 text-[11px] font-semibold transition-colors cursor-pointer rounded-xs ${
+          onClick={() => void openOptionsWindow(activeSymbol)}
+          className={`flex items-center justify-center gap-1 text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] ${
             isOptMode
               ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
               : "text-[var(--color-gold)] hover:bg-[var(--color-gold-soft)]"
           }`}
         >
           <span>{t.optionSelect}</span>
-          <ArrowUpRight className="h-3 w-3" />
+          <ArrowUpRight className="h-3.5 w-3.5" />
         </button>
       </div>
 
@@ -283,12 +328,25 @@ export const OrderTicket: React.FC = () => {
               </div>
               <div className="flex items-center justify-between font-num text-[10px] mt-1 pt-1 border-t border-[var(--border-hairline)]/60">
                 <span className="text-[var(--color-gold)]">
-                  Δ {selectedOption.delta >= 0 ? `+${selectedOption.delta.toFixed(2)}` : selectedOption.delta.toFixed(2)}
+                  Δ{" "}
+                  {selectedOption.delta != null
+                    ? selectedOption.delta >= 0
+                      ? `+${selectedOption.delta.toFixed(2)}`
+                      : selectedOption.delta.toFixed(2)
+                    : "—"}
                 </span>
-                <span className="text-[var(--text-secondary)]">Γ {selectedOption.gamma.toFixed(3)}</span>
-                <span className="text-[var(--color-down)]">Θ {selectedOption.theta.toFixed(2)}</span>
-                <span className="text-[var(--text-secondary)]">V {selectedOption.vega.toFixed(2)}</span>
-                <span className="text-[var(--color-gold)]">IV {selectedOption.iv.toFixed(1)}%</span>
+                <span className="text-[var(--text-secondary)]">
+                  Γ {selectedOption.gamma != null ? selectedOption.gamma.toFixed(3) : "—"}
+                </span>
+                <span className="text-[var(--color-down)]">
+                  Θ {selectedOption.theta != null ? selectedOption.theta.toFixed(2) : "—"}
+                </span>
+                <span className="text-[var(--text-secondary)]">
+                  V {selectedOption.vega != null ? selectedOption.vega.toFixed(2) : "—"}
+                </span>
+                <span className="text-[var(--color-gold)]">
+                  IV {selectedOption.iv != null ? `${selectedOption.iv.toFixed(1)}%` : "—"}
+                </span>
               </div>
             </>
           ) : (
@@ -302,13 +360,13 @@ export const OrderTicket: React.FC = () => {
         <button
           type="button"
           onClick={() => applyQuickPrice("bid")}
-          className="flex flex-col items-start bg-[var(--bg-panel)] hover:bg-[var(--color-up-soft)] px-2.5 py-1.5 transition-colors cursor-pointer text-left"
+          className="flex flex-col items-start bg-[var(--bg-panel)] hover:bg-[var(--color-up-soft)] px-3.5 py-2.5 transition-colors cursor-pointer text-left"
         >
-          <div className="flex w-full items-center justify-between text-[10px] text-[var(--text-muted)]">
+          <div className="flex w-full items-center justify-between text-[11px] text-[var(--text-muted)]">
             <span>{t.bidOne}</span>
             <span className="font-num">× {formatQty(activeBidSize)}</span>
           </div>
-          <span className="font-num text-[13px] font-bold text-[var(--color-up)]">
+          <span className="font-num text-[15px] font-bold text-[var(--color-up)] mt-0.5">
             {formatPrice(activeBid)}
           </span>
         </button>
@@ -316,13 +374,13 @@ export const OrderTicket: React.FC = () => {
         <button
           type="button"
           onClick={() => applyQuickPrice("ask")}
-          className="flex flex-col items-end bg-[var(--bg-panel)] hover:bg-[var(--color-down-soft)] px-2.5 py-1.5 transition-colors cursor-pointer text-right"
+          className="flex flex-col items-end bg-[var(--bg-panel)] hover:bg-[var(--color-down-soft)] px-3.5 py-2.5 transition-colors cursor-pointer text-right"
         >
-          <div className="flex w-full items-center justify-between text-[10px] text-[var(--text-muted)]">
+          <div className="flex w-full items-center justify-between text-[11px] text-[var(--text-muted)]">
             <span className="font-num">× {formatQty(activeAskSize)}</span>
             <span>{t.askOne}</span>
           </div>
-          <span className="font-num text-[13px] font-bold text-[var(--color-down)]">
+          <span className="font-num text-[15px] font-bold text-[var(--color-down)] mt-0.5">
             {formatPrice(activeAsk)}
           </span>
         </button>
@@ -331,15 +389,15 @@ export const OrderTicket: React.FC = () => {
       {/* Main Order Form Body */}
       <form
         onSubmit={handleSubmit}
-        className="flex flex-1 min-h-0 flex-col justify-between overflow-y-auto terminal-scroll px-2.5 py-2.5 gap-2.5"
+        className="flex flex-1 min-h-0 flex-col justify-between overflow-y-auto terminal-scroll px-3.5 py-3.5 gap-3.5"
       >
-        <div className="flex flex-col gap-2.5">
+        <div className="flex flex-col gap-3.5">
           {/* BUY / SELL Prominent Buttons */}
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-2 gap-2">
             <button
               type="button"
               onClick={() => setSide("BUY")}
-              className={`h-8 font-bold text-[12px] border transition-colors cursor-pointer rounded-xs ${
+              className={`h-9 font-bold text-[13px] border transition-colors cursor-pointer rounded-[6px] ${
                 isBuy
                   ? "bg-[var(--color-up)] border-[var(--color-up)] text-[#04140e]"
                   : "bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--color-up)]"
@@ -350,7 +408,7 @@ export const OrderTicket: React.FC = () => {
             <button
               type="button"
               onClick={() => setSide("SELL")}
-              className={`h-8 font-bold text-[12px] border transition-colors cursor-pointer rounded-xs ${
+              className={`h-9 font-bold text-[13px] border transition-colors cursor-pointer rounded-[6px] ${
                 !isBuy
                   ? "bg-[var(--color-down)] border-[var(--color-down)] text-white"
                   : "bg-[var(--bg-canvas)] border-[var(--border-hairline)] text-[var(--text-secondary)] hover:text-[var(--color-down)]"
@@ -360,33 +418,55 @@ export const OrderTicket: React.FC = () => {
             </button>
           </div>
 
-          {/* Order Type Tabs with Binance Gold Underline */}
-          <div className="flex items-center gap-3 border-b border-[var(--border-hairline)]">
-            {(
-              [
-                { id: "LMT", label: t.orderLmt },
-                { id: "MKT", label: t.orderMkt },
-                { id: "STP", label: t.orderStp },
-              ] as const
-            ).map((tab) => (
-              <button
-                key={tab.id}
-                type="button"
-                onClick={() => setOrderType(tab.id)}
-                className={`pb-1.5 text-[11px] font-semibold border-b-2 transition-colors cursor-pointer ${
-                  orderType === tab.id
-                    ? "border-[var(--color-gold)] text-[var(--color-gold)]"
-                    : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {tab.label}
-              </button>
-            ))}
+          {/* Order Type Tabs with Binance Gold Underline + DAY/GTC TIF */}
+          <div className="flex items-center justify-between border-b border-[var(--border-hairline)]">
+            <div className="flex items-center gap-4">
+              {(
+                [
+                  { id: "LMT", label: t.orderLmt },
+                  { id: "MKT", label: t.orderMkt },
+                  { id: "STP", label: t.orderStp },
+                ] as const
+              ).map((tab) => (
+                <button
+                  key={tab.id}
+                  type="button"
+                  onClick={() => {
+                    setOrderType(tab.id);
+                    setAwaitingConfirm(false);
+                  }}
+                  className={`pb-2 text-[12px] font-semibold border-b-2 transition-colors cursor-pointer ${
+                    orderType === tab.id
+                      ? "border-[var(--color-gold)] text-[var(--color-gold)]"
+                      : "border-transparent text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {tab.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex items-center gap-1 pb-1.5">
+              {(["DAY", "GTC"] as const).map((item) => (
+                <button
+                  key={item}
+                  type="button"
+                  onClick={() => setTif(item)}
+                  className={`px-2 py-0.5 font-num text-[11px] font-bold rounded-[4px] cursor-pointer ${
+                    tif === item
+                      ? "bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                      : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                  }`}
+                >
+                  {item}
+                </button>
+              ))}
+            </div>
           </div>
 
           {/* Price / Stop Input */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[10px]">
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[11px]">
               <label htmlFor="ticket-price" className="text-[var(--text-muted)]">
                 {orderType === "STP" ? t.stopPriceLabel : t.priceLabel}
               </label>
@@ -400,9 +480,9 @@ export const OrderTicket: React.FC = () => {
                     type="button"
                     onClick={() => stepPrice(-0.01)}
                     aria-label="Decrease price"
-                    className="flex h-7 w-7 shrink-0 items-center justify-center border border-r-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-l-xs"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center border border-r-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-l-[6px]"
                   >
-                    <Minus className="h-3 w-3" />
+                    <Minus className="h-3.5 w-3.5" />
                   </button>
                   <input
                     id="ticket-price"
@@ -415,59 +495,59 @@ export const OrderTicket: React.FC = () => {
                         ? setStopInput(e.target.value)
                         : setPriceInput(e.target.value)
                     }
-                    className="h-7 w-full min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2 text-center font-num text-[12px] font-semibold text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none"
+                    className="h-9 w-full min-w-0 border border-[var(--border-hairline)] bg-[var(--bg-canvas)] px-2.5 text-center font-num text-[13px] font-semibold text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none"
                   />
                   <button
                     type="button"
                     onClick={() => stepPrice(0.01)}
                     aria-label="Increase price"
-                    className="flex h-7 w-7 shrink-0 items-center justify-center border border-l-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-r-xs"
+                    className="flex h-9 w-9 shrink-0 items-center justify-center border border-l-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-r-[6px]"
                   >
-                    <Plus className="h-3 w-3" />
+                    <Plus className="h-3.5 w-3.5" />
                   </button>
                 </div>
 
-                <div className="grid grid-cols-3 gap-1">
+                <div className="grid grid-cols-3 gap-1.5">
                   <button
                     type="button"
                     onClick={() => applyQuickPrice("bid")}
-                    className="h-6 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[10px] font-medium text-[var(--color-up)] hover:border-[var(--color-up)]/50 cursor-pointer rounded-xs"
+                    className="h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--color-up)] hover:border-[var(--color-up)]/50 cursor-pointer rounded-[4px]"
                   >
                     {t.bidBtn}
                   </button>
                   <button
                     type="button"
                     onClick={() => applyQuickPrice("mid")}
-                    className="h-6 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[10px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-xs"
+                    className="h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[4px]"
                   >
                     {t.midBtn}
                   </button>
                   <button
                     type="button"
                     onClick={() => applyQuickPrice("ask")}
-                    className="h-6 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[10px] font-medium text-[var(--color-down)] hover:border-[var(--color-down)]/50 cursor-pointer rounded-xs"
+                    className="h-7 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[11px] font-medium text-[var(--color-down)] hover:border-[var(--color-down)]/50 cursor-pointer rounded-[4px]"
                   >
                     {t.askBtn}
                   </button>
                 </div>
               </>
             ) : (
-              <div className="flex h-7 items-center justify-center border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[11px] text-[var(--text-secondary)] rounded-xs">
+              <div className="flex h-9 items-center justify-center border border-dashed border-[var(--border-strong)] bg-[var(--bg-canvas)] text-[12px] text-[var(--text-secondary)] rounded-[6px]">
                 {t.mktPlaceholder} (~{formatPrice(effectivePrice)})
               </div>
             )}
           </div>
 
           {/* Quantity + Warm Gold 0%–100% Slider */}
-          <div className="flex flex-col gap-1.5">
-            <div className="flex items-center justify-between text-[10px]">
+          <div className="flex flex-col gap-2">
+            <div className="flex items-center justify-between text-[11px]">
               <label htmlFor="ticket-qty" className="text-[var(--text-muted)]">
                 {isOptMode ? t.contractsLabel : t.qtyLabel}
               </label>
               <span className="font-num text-[var(--text-secondary)]">
                 {isOptMode
                   ? t.contractUnitNote
-                  : `${t.heldPos} ${formatQty(heldQty)} ${t.shareUnit}`}
+                  : `${t.heldPos} ${formatQty(heldQty)} ${unitLabel}`}
               </span>
             </div>
 
@@ -479,15 +559,15 @@ export const OrderTicket: React.FC = () => {
                 min="1"
                 value={qtyInput}
                 onChange={(e) => setQtyInput(e.target.value)}
-                className="h-7 w-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-2.5 pr-9 text-right font-num text-[12px] font-semibold text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none rounded-xs"
+                className="h-9 w-full border border-[var(--border-hairline)] bg-[var(--bg-canvas)] pl-3 pr-10 text-right font-num text-[13px] font-semibold text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none rounded-[6px]"
               />
-              <span className="pointer-events-none absolute right-2.5 text-[10px] text-[var(--text-muted)]">
-                {isOptMode ? t.contractUnit : t.shareUnit}
+              <span className="pointer-events-none absolute right-3 text-[11px] text-[var(--text-muted)]">
+                {unitLabel}
               </span>
             </div>
 
             {/* Binance-style Warm Gold Slider */}
-            <div className="pt-0.5">
+            <div className="pt-1">
               <input
                 type="range"
                 min={0}
@@ -500,7 +580,7 @@ export const OrderTicket: React.FC = () => {
                 }}
                 className="gold-slider"
               />
-              <div className="flex items-center justify-between mt-1 font-num text-[9px] text-[var(--text-muted)]">
+              <div className="flex items-center justify-between mt-1.5 font-num text-[11px] text-[var(--text-muted)]">
                 {[0, 25, 50, 75, 100].map((mark) => (
                   <button
                     key={mark}
@@ -521,49 +601,109 @@ export const OrderTicket: React.FC = () => {
 
           {/* Outside RTH Switch (Stocks) */}
           {!isOptMode && (
-            <label className="flex items-center justify-between py-0.5 cursor-pointer">
-              <span className="text-[11px] text-[var(--text-secondary)]">{t.outsideRth}</span>
-              <button
-                type="button"
-                role="switch"
-                aria-checked={outsideRth}
-                onClick={() => setOutsideRth((v) => !v)}
-                className={`relative inline-flex h-4 w-8 items-center rounded-full transition-colors cursor-pointer ${
-                  outsideRth ? "bg-[var(--color-gold)]" : "bg-[var(--border-strong)]"
+            <div className="flex flex-col gap-1 py-1">
+              <label
+                className={`flex items-center justify-between ${
+                  orderType === "MKT" ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
                 }`}
               >
-                <span
-                  className={`inline-block h-3 w-3 transform rounded-full bg-[var(--bg-canvas)] transition-transform ${
-                    outsideRth ? "translate-x-4.5" : "translate-x-0.5"
+                <span className="text-[12px] text-[var(--text-secondary)]">{t.outsideRth}</span>
+                <button
+                  type="button"
+                  role="switch"
+                  disabled={orderType === "MKT"}
+                  aria-checked={orderType === "MKT" ? false : outsideRth}
+                  onClick={() => orderType !== "MKT" && setOutsideRth((v) => !v)}
+                  className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${
+                    orderType === "MKT"
+                      ? "bg-[var(--border-strong)] cursor-not-allowed"
+                      : outsideRth
+                        ? "bg-[var(--color-gold)] cursor-pointer"
+                        : "bg-[var(--border-strong)] cursor-pointer"
                   }`}
-                />
-              </button>
-            </label>
+                >
+                  <span
+                    className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--bg-canvas)] transition-transform ${
+                      orderType !== "MKT" && outsideRth ? "translate-x-4.5" : "translate-x-1"
+                    }`}
+                  />
+                </button>
+              </label>
+              {orderType === "MKT" && (
+                <span className="text-[10px] text-[var(--text-muted)]">
+                  {t.mktOutsideRthNote}
+                </span>
+              )}
+            </div>
           )}
         </div>
 
-        {/* Estimated Amount + Primary Submit CTA */}
-        <div className="flex flex-col gap-2 pt-1">
-          <div className="flex items-center justify-between text-[11px]">
+        {/* Estimated Amount + Risk Guard Warning + Primary Submit CTA */}
+        <div className="flex flex-col gap-2.5 pt-2 border-t border-[var(--border-hairline)]/60">
+          <div className="flex items-center justify-between text-[12px]">
             <span className="text-[var(--text-muted)]">
               {isOptMode ? t.estPremium : t.estAmount}
             </span>
-            <span className="font-num text-[12px] font-bold text-[var(--text-primary)]">
+            <span className="font-num text-[14px] font-bold text-[var(--text-primary)]">
               {formatCurrency(estimatedAmount)}
             </span>
           </div>
 
-          <button
-            type="submit"
-            disabled={submitting || !connected || !Number.isFinite(parsedQty) || parsedQty <= 0}
-            className={`flex h-9 w-full items-center justify-center font-bold tracking-wide text-[12px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed rounded-xs ${
-              isBuy
-                ? "bg-[var(--color-up)] hover:bg-[var(--color-up-hover)] text-[#04140e]"
-                : "bg-[var(--color-down)] hover:bg-[var(--color-down-hover)] text-white"
-            }`}
-          >
-            {ctaTitle}
-          </button>
+          {exceedsRiskCap && (
+            <div className="flex items-center gap-2 rounded-[5px] border border-[var(--color-down)]/40 bg-[var(--color-down-soft)] px-2.5 py-1.5 text-[11px] text-[var(--color-down)]">
+              <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+              <span className="truncate">
+                {t.riskCapExceeded(formatCurrency(maxOrderNotional))}
+              </span>
+            </div>
+          )}
+
+          {awaitingConfirm ? (
+            <div className="flex flex-col gap-2 rounded-[6px] border border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)]/50 p-2.5">
+              <div className="text-[11px] font-semibold text-[var(--color-gold)]">
+                {t.confirmOrderTitle} · {tif} · {formatCurrency(estimatedAmount)}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                <button
+                  type="button"
+                  onClick={() => setAwaitingConfirm(false)}
+                  className="h-9 border border-[var(--border-strong)] bg-[var(--bg-panel)] text-[12px] font-semibold text-[var(--text-primary)] rounded-[5px] cursor-pointer"
+                >
+                  {t.confirmOrderBack}
+                </button>
+                <button
+                  type="button"
+                  disabled={submitting}
+                  onClick={() => void executeOrder()}
+                  className={`h-9 text-[12px] font-bold rounded-[5px] cursor-pointer ${
+                    isBuy
+                      ? "bg-[var(--color-up)] text-[#04140e]"
+                      : "bg-[var(--color-down)] text-white"
+                  }`}
+                >
+                  {t.confirmOrderSubmit}
+                </button>
+              </div>
+            </div>
+          ) : (
+            <button
+              type="submit"
+              disabled={
+                submitting ||
+                !connected ||
+                !Number.isFinite(parsedQty) ||
+                parsedQty <= 0 ||
+                exceedsRiskCap
+              }
+              className={`flex h-10 w-full items-center justify-center font-bold tracking-wide text-[13px] transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed rounded-[6px] ${
+                isBuy
+                  ? "bg-[var(--color-up)] hover:bg-[var(--color-up-hover)] text-[#04140e]"
+                  : "bg-[var(--color-down)] hover:bg-[var(--color-down-hover)] text-white"
+              }`}
+            >
+              {ctaTitle}
+            </button>
+          )}
         </div>
       </form>
 
@@ -575,7 +715,7 @@ export const OrderTicket: React.FC = () => {
         }
         onDragEnd={() => persistPreferences()}
         onDoubleClick={() => {
-          setMarginCardHeight(126);
+          setMarginCardHeight(144);
           persistPreferences();
         }}
       />
@@ -583,23 +723,23 @@ export const OrderTicket: React.FC = () => {
       {/* Bottom Pinned Margin Ratio Arc Gauge Card (Resizable Height) */}
       <div
         style={{ height: `${marginCardHeight}px` }}
-        className="shrink-0 overflow-y-auto terminal-scroll bg-[var(--bg-elevated)]/60 px-3 py-2.5 flex flex-col justify-center"
+        className="shrink-0 overflow-y-auto terminal-scroll bg-[var(--bg-elevated)]/60 px-4 py-3 flex flex-col justify-center"
       >
-        <div className="flex items-center justify-between mb-1.5">
-          <span className="text-[11px] font-semibold text-[var(--text-primary)]">
+        <div className="flex items-center justify-between mb-2">
+          <span className="text-[12px] font-semibold text-[var(--text-primary)]">
             {t.marginRatio}
           </span>
           <span
             style={{ color: riskLevel.color, backgroundColor: riskLevel.bg }}
-            className="px-1.5 py-0.25 text-[10px] font-semibold rounded-xs"
+            className="px-2 py-0.5 text-[10px] font-semibold rounded-[4px]"
           >
             {riskLevel.label}
           </span>
         </div>
 
-        <div className="flex items-center gap-3">
+        <div className="flex items-center gap-3.5">
           {/* Semi-circular SVG Arc Gauge */}
-          <div className="relative flex w-[76px] h-[46px] shrink-0 items-end justify-center">
+          <div className="relative flex w-[84px] h-[50px] shrink-0 items-end justify-center">
             <svg viewBox="0 0 80 46" className="w-full h-full overflow-visible">
               <path
                 d="M 10 40 A 30 30 0 0 1 70 40"
@@ -620,13 +760,13 @@ export const OrderTicket: React.FC = () => {
             </svg>
             <span
               style={{ color: riskLevel.color }}
-              className="absolute bottom-0.5 font-num text-[11px] font-bold"
+              className="absolute bottom-0.5 font-num text-[12px] font-bold"
             >
               {marginPct.toFixed(1)}%
             </span>
           </div>
 
-          <div className="flex-1 flex flex-col gap-1 text-[10px]">
+          <div className="flex-1 flex flex-col gap-1.5 text-[11px]">
             <div className="flex items-center justify-between">
               <span className="text-[var(--text-muted)]">{t.maintMargin}</span>
               <span className="font-num font-semibold text-[var(--text-primary)]">
