@@ -21,6 +21,7 @@ export const BottomPanel: React.FC = () => {
   const logs = useTradingStore((s) => s.logs);
   const account = useTradingStore((s) => s.account);
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
+  const bottomPanelHeight = useTradingStore((s) => s.bottomPanelHeight);
   const language = useTradingStore((s) => s.language);
 
   const setActiveSymbol = useTradingStore((s) => s.setActiveSymbol);
@@ -51,7 +52,10 @@ export const BottomPanel: React.FC = () => {
   };
 
   return (
-    <section className="flex h-[200px] shrink-0 flex-col border-t border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden">
+    <section
+      style={{ height: `${bottomPanelHeight}px` }}
+      className="flex shrink-0 flex-col bg-[var(--bg-panel)] overflow-hidden"
+    >
       {/* Tab Header Bar */}
       <div className="flex h-8 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-2.5">
         <div className="flex items-center gap-3" role="tablist">

@@ -4,6 +4,7 @@ import { formatCurrency, formatPrice, formatQty } from "../lib/format";
 import { getDict } from "../lib/i18n";
 import { useTradingStore } from "../store/useTradingStore";
 import type { OrderSide, OrderType } from "../types/trading";
+import { ResizeHandle } from "./ResizeHandle";
 
 export const OrderTicket: React.FC = () => {
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
@@ -12,6 +13,10 @@ export const OrderTicket: React.FC = () => {
   const account = useTradingStore((s) => s.account);
   const connected = useTradingStore((s) => s.status.connected);
   const language = useTradingStore((s) => s.language);
+  const orderTicketWidth = useTradingStore((s) => s.orderTicketWidth);
+  const marginCardHeight = useTradingStore((s) => s.marginCardHeight);
+  const setMarginCardHeight = useTradingStore((s) => s.setMarginCardHeight);
+  const persistPreferences = useTradingStore((s) => s.persistPreferences);
   const ticketAssetMode = useTradingStore((s) => s.ticketAssetMode);
   const selectedOption = useTradingStore((s) => s.selectedOption);
   const presetPrice = useTradingStore((s) => s.ticketPresetPrice);
@@ -215,7 +220,10 @@ export const OrderTicket: React.FC = () => {
   })();
 
   return (
-    <aside className="flex w-[288px] shrink-0 flex-col border-l border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden">
+    <aside
+      style={{ width: `${orderTicketWidth}px` }}
+      className="flex shrink-0 flex-col bg-[var(--bg-panel)] overflow-hidden"
+    >
       {/* Top Asset Mode Switch: 正股交易 | 期权选约 ↗ */}
       <div className="grid grid-cols-2 h-8 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 gap-0.5">
         <button
@@ -559,8 +567,24 @@ export const OrderTicket: React.FC = () => {
         </div>
       </form>
 
-      {/* Bottom Pinned Margin Ratio Arc Gauge Card (Version B / Option 4 Signature) */}
-      <div className="shrink-0 border-t border-[var(--border-hairline)] bg-[var(--bg-elevated)]/60 px-3 py-2.5">
+      {/* Draggable divider between Order Ticket form and Margin Ratio card */}
+      <ResizeHandle
+        orientation="horizontal"
+        onDragDelta={(delta) =>
+          setMarginCardHeight(useTradingStore.getState().marginCardHeight - delta)
+        }
+        onDragEnd={() => persistPreferences()}
+        onDoubleClick={() => {
+          setMarginCardHeight(126);
+          persistPreferences();
+        }}
+      />
+
+      {/* Bottom Pinned Margin Ratio Arc Gauge Card (Resizable Height) */}
+      <div
+        style={{ height: `${marginCardHeight}px` }}
+        className="shrink-0 overflow-y-auto terminal-scroll bg-[var(--bg-elevated)]/60 px-3 py-2.5 flex flex-col justify-center"
+      >
         <div className="flex items-center justify-between mb-1.5">
           <span className="text-[11px] font-semibold text-[var(--text-primary)]">
             {t.marginRatio}

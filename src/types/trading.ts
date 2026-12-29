@@ -17,6 +17,10 @@ export interface AppPreferences {
   watchlistCollapsed: boolean;
   activeSymbol: string;
   timeframe: Timeframe;
+  watchlistWidth: number;
+  orderTicketWidth: number;
+  bottomPanelHeight: number;
+  marginCardHeight: number;
 }
 
 export interface BrokerStatus {

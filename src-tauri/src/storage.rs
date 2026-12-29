@@ -132,6 +132,10 @@ impl SqliteStore {
             ("watchlist_collapsed", "false"),
             ("active_symbol", "NVDA"),
             ("timeframe", "5m"),
+            ("watchlist_width", "228"),
+            ("order_ticket_width", "296"),
+            ("bottom_panel_height", "210"),
+            ("margin_card_height", "126"),
         ];
         for (k, v) in defaults {
             let _ = conn.execute(
@@ -273,6 +277,22 @@ impl SqliteStore {
         let timeframe = Self::get_setting_locked(&conn, "timeframe")
             .map(|v| Timeframe::from_str_lossy(&v))
             .unwrap_or(def.timeframe);
+        let watchlist_width = Self::get_setting_locked(&conn, "watchlist_width")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(160, 440))
+            .unwrap_or(def.watchlist_width);
+        let order_ticket_width = Self::get_setting_locked(&conn, "order_ticket_width")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(240, 460))
+            .unwrap_or(def.order_ticket_width);
+        let bottom_panel_height = Self::get_setting_locked(&conn, "bottom_panel_height")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(120, 480))
+            .unwrap_or(def.bottom_panel_height);
+        let margin_card_height = Self::get_setting_locked(&conn, "margin_card_height")
+            .and_then(|v| v.parse::<u32>().ok())
+            .map(|v| v.clamp(96, 260))
+            .unwrap_or(def.margin_card_height);
 
         Ok(AppPreferences {
             language,
@@ -280,6 +300,10 @@ impl SqliteStore {
             watchlist_collapsed,
             active_symbol,
             timeframe,
+            watchlist_width,
+            order_ticket_width,
+            bottom_panel_height,
+            margin_card_height,
         })
     }
 
@@ -299,6 +323,30 @@ impl SqliteStore {
         )?;
         Self::upsert_setting_locked(&conn, "active_symbol", &prefs.active_symbol, now)?;
         Self::upsert_setting_locked(&conn, "timeframe", prefs.timeframe.as_str(), now)?;
+        Self::upsert_setting_locked(
+            &conn,
+            "watchlist_width",
+            &prefs.watchlist_width.clamp(160, 440).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "order_ticket_width",
+            &prefs.order_ticket_width.clamp(240, 460).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "bottom_panel_height",
+            &prefs.bottom_panel_height.clamp(120, 480).to_string(),
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "margin_card_height",
+            &prefs.margin_card_height.clamp(96, 260).to_string(),
+            now,
+        )?;
         Ok(())
     }
 }
@@ -362,6 +410,10 @@ mod tests {
             watchlist_collapsed: true,
             active_symbol: "META".to_string(),
             timeframe: Timeframe::H1,
+            watchlist_width: 260,
+            order_ticket_width: 340,
+            bottom_panel_height: 280,
+            margin_card_height: 150,
         };
         store.save_preferences(&prefs).unwrap();
         let loaded_prefs = store.get_preferences().unwrap();
@@ -370,5 +422,9 @@ mod tests {
         assert!(loaded_prefs.watchlist_collapsed);
         assert_eq!(loaded_prefs.active_symbol, "META");
         assert_eq!(loaded_prefs.timeframe, Timeframe::H1);
+        assert_eq!(loaded_prefs.watchlist_width, 260);
+        assert_eq!(loaded_prefs.order_ticket_width, 340);
+        assert_eq!(loaded_prefs.bottom_panel_height, 280);
+        assert_eq!(loaded_prefs.margin_card_height, 150);
     }
 }

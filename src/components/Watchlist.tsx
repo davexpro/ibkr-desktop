@@ -11,6 +11,7 @@ export const Watchlist: React.FC = () => {
 
   const watchlist = useTradingStore((s) => s.watchlist);
   const collapsed = useTradingStore((s) => s.watchlistCollapsed);
+  const watchlistWidth = useTradingStore((s) => s.watchlistWidth);
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
   const quotes = useTradingStore((s) => s.quotes);
   const positions = useTradingStore((s) => s.positions);
@@ -99,7 +100,10 @@ export const Watchlist: React.FC = () => {
   }
 
   return (
-    <aside className="flex w-[224px] shrink-0 flex-col border-r border-[var(--border-hairline)] bg-[var(--bg-panel)] overflow-hidden">
+    <aside
+      style={{ width: `${watchlistWidth}px` }}
+      className="flex shrink-0 flex-col bg-[var(--bg-panel)] overflow-hidden"
+    >
       {/* Header + Collapse Button */}
       <div className="flex h-10 shrink-0 items-center justify-between border-b border-[var(--border-hairline)] px-2.5">
         <div className="flex items-center gap-1.5">

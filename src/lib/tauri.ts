@@ -49,6 +49,18 @@ export const windowControls = {
     if (!isTauriRuntime()) return;
     await getCurrentWindow().toggleMaximize();
   },
+  async isMaximized(): Promise<boolean> {
+    if (!isTauriRuntime()) return false;
+    try {
+      return await getCurrentWindow().isMaximized();
+    } catch {
+      return false;
+    }
+  },
+  async onResized(cb: () => void): Promise<() => void> {
+    if (!isTauriRuntime()) return () => {};
+    return getCurrentWindow().onResized(cb);
+  },
   async close(): Promise<void> {
     if (!isTauriRuntime()) return;
     await getCurrentWindow().close();

@@ -32,6 +32,19 @@ impl Default for BrokerConfig {
     }
 }
 
+fn default_watchlist_width() -> u32 {
+    228
+}
+fn default_order_ticket_width() -> u32 {
+    296
+}
+fn default_bottom_panel_height() -> u32 {
+    210
+}
+fn default_margin_card_height() -> u32 {
+    126
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppPreferences {
@@ -40,6 +53,14 @@ pub struct AppPreferences {
     pub watchlist_collapsed: bool,
     pub active_symbol: String,
     pub timeframe: Timeframe,
+    #[serde(default = "default_watchlist_width")]
+    pub watchlist_width: u32,
+    #[serde(default = "default_order_ticket_width")]
+    pub order_ticket_width: u32,
+    #[serde(default = "default_bottom_panel_height")]
+    pub bottom_panel_height: u32,
+    #[serde(default = "default_margin_card_height")]
+    pub margin_card_height: u32,
 }
 
 impl Default for AppPreferences {
@@ -50,6 +71,10 @@ impl Default for AppPreferences {
             watchlist_collapsed: false,
             active_symbol: "NVDA".to_string(),
             timeframe: Timeframe::M5,
+            watchlist_width: default_watchlist_width(),
+            order_ticket_width: default_order_ticket_width(),
+            bottom_panel_height: default_bottom_panel_height(),
+            margin_card_height: default_margin_card_height(),
         }
     }
 }

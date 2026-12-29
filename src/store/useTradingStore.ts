@@ -45,6 +45,10 @@ interface TradingState {
   ibkrConfig: BrokerConfig;
   watchlist: string[];
   watchlistCollapsed: boolean;
+  watchlistWidth: number;
+  orderTicketWidth: number;
+  bottomPanelHeight: number;
+  marginCardHeight: number;
   activeSymbol: string;
   timeframe: Timeframe;
   centerView: CenterView;
@@ -78,6 +82,10 @@ interface TradingState {
   setCenterView: (view: CenterView) => void;
   setTicketAssetMode: (mode: TicketAssetMode) => void;
   toggleWatchlistCollapsed: () => void;
+  setWatchlistWidth: (width: number) => void;
+  setOrderTicketWidth: (width: number) => void;
+  setBottomPanelHeight: (height: number) => void;
+  setMarginCardHeight: (height: number) => void;
   setLanguage: (lang: Language) => void;
   toggleIndicator: (key: "ma" | "vol") => void;
   setThemeMode: (mode: ThemeMode) => void;
@@ -167,6 +175,10 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   },
   watchlist: DEFAULT_WATCHLIST,
   watchlistCollapsed: false,
+  watchlistWidth: 228,
+  orderTicketWidth: 296,
+  bottomPanelHeight: 210,
+  marginCardHeight: 126,
   activeSymbol: "NVDA",
   timeframe: "5m",
   centerView: "chart",
@@ -207,6 +219,10 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       watchlistCollapsed: s.watchlistCollapsed,
       activeSymbol: s.activeSymbol,
       timeframe: s.timeframe,
+      watchlistWidth: Math.round(s.watchlistWidth),
+      orderTicketWidth: Math.round(s.orderTicketWidth),
+      bottomPanelHeight: Math.round(s.bottomPanelHeight),
+      marginCardHeight: Math.round(s.marginCardHeight),
     };
     brokerApi.saveAppPreferences(prefs).catch(() => {
       // Non-fatal preference write failure
@@ -313,6 +329,10 @@ export const useTradingStore = create<TradingState>((set, get) => ({
         ibkrConfig,
         watchlist,
         watchlistCollapsed: prefs.watchlistCollapsed,
+        watchlistWidth: prefs.watchlistWidth || 228,
+        orderTicketWidth: prefs.orderTicketWidth || 296,
+        bottomPanelHeight: prefs.bottomPanelHeight || 210,
+        marginCardHeight: prefs.marginCardHeight || 126,
         activeSymbol,
         timeframe: prefs.timeframe,
         language: lang,
@@ -386,6 +406,22 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   toggleWatchlistCollapsed: () => {
     set((s) => ({ watchlistCollapsed: !s.watchlistCollapsed }));
     get().persistPreferences();
+  },
+
+  setWatchlistWidth: (width) => {
+    set({ watchlistWidth: Math.round(Math.min(440, Math.max(160, width))) });
+  },
+
+  setOrderTicketWidth: (width) => {
+    set({ orderTicketWidth: Math.round(Math.min(460, Math.max(240, width))) });
+  },
+
+  setBottomPanelHeight: (height) => {
+    set({ bottomPanelHeight: Math.round(Math.min(480, Math.max(120, height))) });
+  },
+
+  setMarginCardHeight: (height) => {
+    set({ marginCardHeight: Math.round(Math.min(260, Math.max(96, height))) });
   },
 
   setLanguage: (language) => {
