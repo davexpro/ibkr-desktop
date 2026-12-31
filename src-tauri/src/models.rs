@@ -21,6 +21,17 @@ pub struct BrokerConfig {
     pub client_id: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayProfile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub client_id: i32,
+    pub is_live: bool,
+}
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
@@ -85,6 +96,50 @@ fn default_max_notional() -> f64 {
 fn default_market_data_mode() -> String {
     "delayed_frozen".to_string()
 }
+fn default_min_tick() -> f64 {
+    0.01
+}
+fn default_option_multiplier() -> u32 {
+    100
+}
+
+/// Round any positive price strictly to the contract's nearest IBKR min_tick increment
+/// (prevents Error 110: "The price does not conform to the minimum price variation").
+pub fn snap_to_tick(price: f64, min_tick: f64) -> f64 {
+    if !price.is_finite() || price <= 0.0 {
+        return price;
+    }
+    let tick = if min_tick.is_finite() && min_tick > 1e-9 {
+        min_tick
+    } else {
+        0.01
+    };
+    let steps = (price / tick).round().max(1.0);
+    let snapped = steps * tick;
+    // Eliminate IEEE-754 floating dust using exact decimal precision of `tick`
+    // (e.g. 0.25 -> 2, 0.05 -> 2, 0.005 -> 3, 0.00005 -> 5, 1.0 -> 0).
+    let decimals = {
+        let s = format!("{:.6}", tick);
+        let trimmed = s.trim_end_matches('0');
+        trimmed
+            .split('.')
+            .nth(1)
+            .map(|d| d.len() as i32)
+            .unwrap_or(0)
+    };
+    let factor = 10_f64.powi(decimals);
+    (snapped * factor).round() / factor
+}
+
+/// Detect whether an IBKR account identifier represents a Live real-money account.
+/// IBKR Paper accounts are always prefixed with 'D' (DU..., DF..., DI...).
+pub fn is_live_ibkr_account(account_id: &str, port: u16) -> bool {
+    let trimmed = account_id.trim().to_uppercase();
+    if trimmed.is_empty() || trimmed == "—" {
+        return port == 4001 || port == 4003 || port == 7496;
+    }
+    !trimmed.starts_with('D')
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +171,8 @@ pub struct AppPreferences {
     pub market_data_mode: String, // "delayed_frozen" | "realtime"
     #[serde(default = "default_true")]
     pub show_macro_bar: bool,
+    #[serde(default)]
+    pub read_only_mode: bool,
 }
 
 impl Default for AppPreferences {
@@ -137,6 +194,7 @@ impl Default for AppPreferences {
             max_order_notional: default_max_notional(),
             market_data_mode: default_market_data_mode(),
             show_macro_bar: true,
+            read_only_mode: false,
         }
     }
 }
@@ -237,6 +295,8 @@ pub struct Quote {
     pub sec_type: String,
     #[serde(default)]
     pub multiplier: f64,
+    #[serde(default = "default_min_tick")]
+    pub min_tick: f64,
     pub session: String,
     pub timestamp: i64,
 }
@@ -277,6 +337,8 @@ pub struct BarEvent {
 #[serde(rename_all = "camelCase")]
 pub struct AccountSummary {
     pub account_id: String,
+    #[serde(default)]
+    pub is_live: bool,
     pub net_liq: f64,
     pub buying_power: f64,
     pub cash: f64,
@@ -293,6 +355,7 @@ impl Default for AccountSummary {
     fn default() -> Self {
         Self {
             account_id: "—".to_string(),
+            is_live: false,
             net_liq: 0.0,
             buying_power: 0.0,
             cash: 0.0,
@@ -314,9 +377,13 @@ pub struct Position {
     pub display_symbol: String,
     pub is_option: bool,
     #[serde(default)]
+    pub contract_id: i32,
+    #[serde(default)]
     pub sec_type: String,
     #[serde(default)]
     pub multiplier: f64,
+    #[serde(default = "default_min_tick")]
+    pub min_tick: f64,
     pub quantity: f64,
     pub avg_cost: f64,
     pub market_price: f64,
@@ -338,6 +405,7 @@ pub enum OrderType {
     Lmt,
     Mkt,
     Stp,
+    Trail,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -355,6 +423,12 @@ pub struct OptionContractSpec {
     pub strike: f64,
     pub right: OptionRightKind,
     pub multiplier: u32,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default)]
+    pub exchange: String,
+    #[serde(default)]
+    pub is_futures_option: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -370,12 +444,44 @@ pub struct OrderRequest {
     pub tif: TimeInForceKind,
     pub outside_rth: bool,
     pub option_contract: Option<OptionContractSpec>,
+    /// Exact IBKR conId when closing a held position (Option / Future / Stock)
+    #[serde(default)]
+    pub contract_id: Option<i32>,
+    /// Fallback price estimate used by backend RiskGuard for MKT / TRAIL orders if quote cache is cold
+    #[serde(default)]
+    pub estimated_price: Option<f64>,
+    /// Trailing stop offset by fixed price amount (when order_type == TRAIL)
+    #[serde(default)]
+    pub trailing_amount: Option<f64>,
+    /// Trailing stop offset by percentage (when order_type == TRAIL, e.g. 2.0 for 2%)
+    #[serde(default)]
+    pub trailing_percent: Option<f64>,
+    /// Optional Bracket Take-Profit limit price attached as child order
+    #[serde(default)]
+    pub take_profit_price: Option<f64>,
+    /// Optional Bracket Stop-Loss trigger price attached as child order
+    #[serde(default)]
+    pub stop_loss_price: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ModifyOrderRequest {
+    pub order_id: i32,
+    pub quantity: f64,
+    pub limit_price: Option<f64>,
+    pub stop_price: Option<f64>,
+    #[serde(default)]
+    pub tif: TimeInForceKind,
+    pub outside_rth: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpenOrder {
     pub order_id: i32,
+    #[serde(default)]
+    pub parent_id: i32,
     pub symbol: String,
     pub contract_label: String,
     pub is_option: bool,
@@ -387,6 +493,14 @@ pub struct OpenOrder {
     pub limit_price: Option<f64>,
     pub stop_price: Option<f64>,
     pub avg_fill_price: Option<f64>,
+    #[serde(default)]
+    pub trailing_amount: Option<f64>,
+    #[serde(default)]
+    pub trailing_percent: Option<f64>,
+    #[serde(default = "default_min_tick")]
+    pub min_tick: f64,
+    #[serde(default)]
+    pub oca_group: String,
     #[serde(default)]
     pub tif: TimeInForceKind,
     pub outside_rth: bool,
@@ -410,6 +524,8 @@ pub struct OptionExpiryInfo {
     pub label_en: String,
     pub dte: i32,
     pub is_monthly: bool,
+    #[serde(default)]
+    pub trading_class: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -417,6 +533,14 @@ pub struct OptionExpiryInfo {
 pub struct OptionLegQuote {
     pub contract_key: String,
     pub symbol: String,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default)]
+    pub exchange: String,
+    #[serde(default)]
+    pub is_futures_option: bool,
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: u32,
     pub expiry: String,
     pub expiry_label_zh: String,
     pub expiry_label_en: String,
@@ -450,6 +574,14 @@ pub struct OptionChainStrikeRow {
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainSnapshot {
     pub symbol: String,
+    #[serde(default)]
+    pub sec_type: String,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: u32,
+    #[serde(default)]
+    pub is_futures_option: bool,
     pub underlying_price: f64,
     pub iv: Option<f64>,
     pub hv: Option<f64>,
@@ -492,5 +624,34 @@ impl SystemLog {
             source: source.into(),
             message: message.into(),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snap_to_tick_rounds_cleanly() {
+        assert!((snap_to_tick(28071.31, 0.25) - 28071.25).abs() < 1e-9);
+        assert!((snap_to_tick(28071.38, 0.25) - 28071.50).abs() < 1e-9);
+        assert!((snap_to_tick(140.374, 0.01) - 140.37).abs() < 1e-9);
+        assert!((snap_to_tick(3.13, 0.05) - 3.15).abs() < 1e-9);
+        assert!((snap_to_tick(1.08432, 0.00005) - 1.08430).abs() < 1e-9);
+        assert!((snap_to_tick(10.123, 0.005) - 10.125).abs() < 1e-9);
+        assert!((snap_to_tick(100.6, 1.0) - 101.0).abs() < 1e-9);
+        assert!((snap_to_tick(0.001, 0.01) - 0.01).abs() < 1e-9);
+    }
+
+    #[test]
+    fn detects_live_vs_paper_account() {
+        assert!(!is_live_ibkr_account("DUR394451", 4004));
+        assert!(!is_live_ibkr_account("DU1234567", 4001));
+        assert!(is_live_ibkr_account("U8492014", 4001));
+        assert!(is_live_ibkr_account("U8492014", 4004));
+        assert!(!is_live_ibkr_account("—", 4004));
+        assert!(is_live_ibkr_account("—", 4001));
+        assert!(is_live_ibkr_account("—", 4003));
+        assert!(is_live_ibkr_account("—", 7496));
     }
 }

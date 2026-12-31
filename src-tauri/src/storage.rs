@@ -5,7 +5,9 @@ use std::sync::Mutex;
 use chrono::Utc;
 use rusqlite::{params, Connection};
 
-use crate::models::{AppPreferences, BrokerConfig, StorageInfo, TimeInForceKind, Timeframe};
+use crate::models::{
+    AppPreferences, BrokerConfig, GatewayProfile, StorageInfo, TimeInForceKind, Timeframe,
+};
 
 const DEFAULT_WATCHLIST: &[&str] = &["NVDA", "AAPL", "SPY", "QQQ", "TSLA", "MSFT"];
 
@@ -41,6 +43,17 @@ impl SqliteStore {
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gateway_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                client_id INTEGER NOT NULL,
+                is_live INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
             ",
@@ -159,12 +172,32 @@ impl SqliteStore {
             ("max_order_notional", "100000"),
             ("market_data_mode", "delayed_frozen"),
             ("show_macro_bar", "true"),
+            ("read_only_mode", "false"),
         ];
         for (k, v) in defaults {
             let _ = conn.execute(
                 "INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?1, ?2, ?3)",
                 params![k, v, now],
             );
+        }
+
+        let profile_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM gateway_profiles", [], |row| row.get(0))
+            .unwrap_or(0);
+        if profile_count == 0 {
+            let default_profiles = [
+                ("preset-paper-remote", "模拟盘服务器", "10.10.66.21", 4004_u16, 101_i32, 0_i32, 0_i64),
+                ("preset-local-paper", "本地 Docker Paper", "127.0.0.1", 4002_u16, 101_i32, 0_i32, 1_i64),
+                ("preset-local-live", "本地 Docker Live", "127.0.0.1", 4001_u16, 101_i32, 1_i32, 2_i64),
+                ("preset-tws-paper", "TWS Paper", "127.0.0.1", 7497_u16, 101_i32, 0_i32, 3_i64),
+            ];
+            for (id, name, host, port, client_id, is_live, sort_order) in default_profiles {
+                let _ = conn.execute(
+                    "INSERT OR IGNORE INTO gateway_profiles (id, name, host, port, client_id, is_live, sort_order, updated_at)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    params![id, name, host, port as i64, client_id, is_live, sort_order, now],
+                );
+            }
         }
 
         Ok(())
@@ -284,6 +317,92 @@ impl SqliteStore {
         Ok(())
     }
 
+    pub fn get_gateway_profiles(&self) -> Result<Vec<GatewayProfile>, String> {
+        let conn = self
+            .conn
+            .lock()
+            .map_err(|_| "SQLite lock poisoned".to_string())?;
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, name, host, port, client_id, is_live
+                 FROM gateway_profiles
+                 ORDER BY sort_order ASC, updated_at DESC",
+            )
+            .map_err(|e| format!("SQLite prepare failed: {}", e))?;
+        let rows = stmt
+            .query_map([], |row| {
+                Ok(GatewayProfile {
+                    id: row.get(0)?,
+                    name: row.get(1)?,
+                    host: row.get(2)?,
+                    port: row.get::<_, i64>(3)?.clamp(1, 65535) as u16,
+                    client_id: row.get(4)?,
+                    is_live: row.get::<_, i64>(5)? != 0,
+                })
+            })
+            .map_err(|e| format!("SQLite query_map failed: {}", e))?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            if let Ok(profile) = item {
+                list.push(profile);
+            }
+        }
+        Ok(list)
+    }
+
+    pub fn save_gateway_profile(&self, profile: &GatewayProfile) -> Result<Vec<GatewayProfile>, String> {
+        let now = Utc::now().timestamp_millis();
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "SQLite lock poisoned".to_string())?;
+            let max_order: i64 = conn
+                .query_row(
+                    "SELECT COALESCE(MAX(sort_order), -1) FROM gateway_profiles",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap_or(-1);
+            conn.execute(
+                "INSERT INTO gateway_profiles (id, name, host, port, client_id, is_live, sort_order, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                 ON CONFLICT(id) DO UPDATE SET
+                   name = excluded.name,
+                   host = excluded.host,
+                   port = excluded.port,
+                   client_id = excluded.client_id,
+                   is_live = excluded.is_live,
+                   updated_at = excluded.updated_at",
+                params![
+                    profile.id,
+                    profile.name,
+                    profile.host,
+                    profile.port as i64,
+                    profile.client_id,
+                    if profile.is_live { 1_i64 } else { 0_i64 },
+                    max_order + 1,
+                    now
+                ],
+            )
+            .map_err(|e| format!("Failed saving gateway profile '{}': {}", profile.name, e))?;
+        }
+        self.get_gateway_profiles()
+    }
+
+    pub fn delete_gateway_profile(&self, id: &str) -> Result<Vec<GatewayProfile>, String> {
+        {
+            let conn = self
+                .conn
+                .lock()
+                .map_err(|_| "SQLite lock poisoned".to_string())?;
+            conn.execute("DELETE FROM gateway_profiles WHERE id = ?1", params![id])
+                .map_err(|e| format!("Failed deleting gateway profile '{}': {}", id, e))?;
+        }
+        self.get_gateway_profiles()
+    }
+
     pub fn get_preferences(&self) -> Result<AppPreferences, String> {
         let conn = self
             .conn
@@ -339,6 +458,9 @@ impl SqliteStore {
         let show_macro_bar = Self::get_setting_locked(&conn, "show_macro_bar")
             .map(|v| v == "true")
             .unwrap_or(def.show_macro_bar);
+        let read_only_mode = Self::get_setting_locked(&conn, "read_only_mode")
+            .map(|v| v == "true")
+            .unwrap_or(def.read_only_mode);
 
         Ok(AppPreferences {
             language,
@@ -357,6 +479,7 @@ impl SqliteStore {
             max_order_notional,
             market_data_mode,
             show_macro_bar,
+            read_only_mode,
         })
     }
 
@@ -432,6 +555,12 @@ impl SqliteStore {
             if prefs.show_macro_bar { "true" } else { "false" },
             now,
         )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "read_only_mode",
+            if prefs.read_only_mode { "true" } else { "false" },
+            now,
+        )?;
         Ok(())
     }
 }
@@ -452,6 +581,17 @@ mod tests {
             CREATE TABLE IF NOT EXISTS app_settings (
                 key TEXT PRIMARY KEY,
                 value TEXT NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS gateway_profiles (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                host TEXT NOT NULL,
+                port INTEGER NOT NULL,
+                client_id INTEGER NOT NULL,
+                is_live INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
                 updated_at INTEGER NOT NULL
             );
             ",
@@ -506,6 +646,7 @@ mod tests {
             max_order_notional: 250_000.0,
             market_data_mode: "realtime".to_string(),
             show_macro_bar: false,
+            read_only_mode: true,
         };
         store.save_preferences(&prefs).unwrap();
         let loaded_prefs = store.get_preferences().unwrap();
@@ -515,9 +656,29 @@ mod tests {
         assert_eq!(loaded_prefs.max_order_notional, 250_000.0);
         assert_eq!(loaded_prefs.market_data_mode, "realtime");
         assert!(!loaded_prefs.show_macro_bar);
+        assert!(loaded_prefs.read_only_mode);
 
         let info = store.get_storage_info().unwrap();
         assert_eq!(info.watchlist_count, 6);
         assert!(info.settings_count >= 15);
+
+        let profiles = store.get_gateway_profiles().unwrap();
+        assert_eq!(profiles.len(), 4);
+        let after_save = store
+            .save_gateway_profile(&GatewayProfile {
+                id: "live-prod".to_string(),
+                name: "实盘主网关".to_string(),
+                host: "10.10.66.22".to_string(),
+                port: 4001,
+                client_id: 0,
+                is_live: true,
+            })
+            .unwrap();
+        assert_eq!(after_save.len(), 5);
+        assert!(after_save
+            .iter()
+            .any(|p| p.id == "live-prod" && p.port == 4001 && p.client_id == 0 && p.is_live));
+        let after_del = store.delete_gateway_profile("live-prod").unwrap();
+        assert_eq!(after_del.len(), 4);
     }
 }

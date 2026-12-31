@@ -5,14 +5,15 @@ use tauri::{AppHandle, Emitter};
 
 use crate::models::{
     AccountSnapshot, AccountSummary, AppPreferences, Bar, BarEvent, BrokerConfig, BrokerMode,
-    BrokerStatus, LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, Position,
-    Quote, SymbolSearchItem, SystemLog, Timeframe,
+    BrokerStatus, LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder, OptionChainSnapshot,
+    OptionLegQuote, OrderRequest, Position, Quote, SymbolSearchItem, SystemLog, Timeframe,
 };
 
 pub const EVENT_BROKER_STATUS: &str = "broker:status";
 pub const EVENT_MARKET_QUOTE: &str = "market:quote";
 pub const EVENT_MARKET_BAR: &str = "market:bar";
 pub const EVENT_MARKET_MACRO: &str = "market:macro";
+pub const EVENT_MARKET_OPTION_LEG: &str = "market:option_leg";
 pub const EVENT_ACCOUNT_UPDATE: &str = "account:update";
 pub const EVENT_POSITION_UPDATE: &str = "position:update";
 pub const EVENT_ORDER_UPDATE: &str = "order:update";
@@ -47,6 +48,10 @@ impl EventBridge {
 
     pub fn emit_macro(&self, tickers: &[MacroTicker]) {
         let _ = self.app.emit(EVENT_MARKET_MACRO, tickers);
+    }
+
+    pub fn emit_option_leg(&self, leg: &OptionLegQuote) {
+        let _ = self.app.emit(EVENT_MARKET_OPTION_LEG, leg);
     }
 
     pub fn emit_account(&self, summary: &AccountSummary) {
@@ -99,10 +104,14 @@ pub trait BrokerClient: Send + Sync {
         symbol: &str,
         expiry: Option<String>,
     ) -> Result<OptionChainSnapshot, String>;
+    async fn unsubscribe_option_chain(&self) -> Result<(), String>;
     async fn get_macro_tickers(&self) -> Result<Vec<MacroTicker>, String>;
     async fn search_symbols(&self, query: &str) -> Result<Vec<SymbolSearchItem>, String>;
     async fn set_market_data_mode(&self, mode: &str) -> Result<(), String>;
+    async fn estimate_order_notional(&self, req: &OrderRequest) -> Option<(f64, f64, f64)>;
+    async fn estimate_modify_notional(&self, req: &ModifyOrderRequest) -> Option<(f64, f64, f64)>;
     async fn place_order(&self, req: OrderRequest) -> Result<OpenOrder, String>;
+    async fn modify_order(&self, req: ModifyOrderRequest) -> Result<OpenOrder, String>;
     async fn cancel_order(&self, order_id: i32) -> Result<(), String>;
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, String>;
 }

@@ -5,6 +5,29 @@ export function formatPrice(value: number | null | undefined, decimals = 2): str
   return value.toFixed(decimals);
 }
 
+export function getTickDecimals(minTick?: number): number {
+  const tick = minTick && Number.isFinite(minTick) && minTick > 1e-9 ? minTick : 0.01;
+  const s = tick.toFixed(6).replace(/0+$/, "");
+  const dot = s.indexOf(".");
+  return dot === -1 ? 0 : Math.min(6, s.length - dot - 1);
+}
+
+export function snapToTick(price: number, minTick?: number): number {
+  if (!Number.isFinite(price) || price <= 0) return price;
+  const tick = minTick && Number.isFinite(minTick) && minTick > 1e-9 ? minTick : 0.01;
+  const steps = Math.max(1, Math.round(price / tick));
+  const decimals = getTickDecimals(tick);
+  return Number((steps * tick).toFixed(decimals));
+}
+
+export function formatTickPrice(value: number | null | undefined, minTick?: number): string {
+  if (value === null || value === undefined || !Number.isFinite(value) || value === 0) {
+    return "—";
+  }
+  const decimals = Math.max(2, getTickDecimals(minTick));
+  return value.toFixed(decimals);
+}
+
 export function formatCurrency(value: number | null | undefined, compact = false): string {
   if (value === null || value === undefined || !Number.isFinite(value)) {
     return "—";

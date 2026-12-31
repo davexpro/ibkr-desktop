@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use async_trait::async_trait;
-use chrono::{NaiveDate, Utc};
+use chrono::{Datelike, NaiveDate, Utc};
 use ibapi::accounts::{AccountGroup, AccountSummaryResult, AccountSummaryTags, PositionUpdate};
 use ibapi::contracts::tick_types::TickType;
 use ibapi::contracts::{Contract, Exchange, ExpirationDate, OptionRight, SecurityType};
@@ -14,7 +14,10 @@ use ibapi::market_data::historical::{
 use ibapi::market_data::realtime::TickTypes;
 use ibapi::market_data::{MarketDataType, TradingHours};
 use ibapi::notices::{NoticeEvent, TwsLink};
-use ibapi::orders::{Action, OrderType as IbOrderType, OrderUpdate, Orders, TimeInForce};
+use ibapi::orders::builder::TrailBy;
+use ibapi::orders::{
+    Action, OcaType, Order as IbOrder, OrderType as IbOrderType, OrderUpdate, Orders, TimeInForce,
+};
 use ibapi::prelude::StreamExt;
 use ibapi::subscriptions::SubscriptionItem;
 use ibapi::Client;
@@ -23,10 +26,11 @@ use tokio::sync::{Mutex, RwLock};
 
 use crate::broker::{BrokerClient, EventBridge};
 use crate::models::{
-    AccountSnapshot, AccountSummary, Bar, BarEvent, BrokerConfig, BrokerMode, BrokerStatus,
-    LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OptionChainStrikeRow, OptionExpiryInfo,
-    OptionLegQuote, OptionRightKind, OrderRequest, OrderSide, OrderType, Position, Quote,
-    SymbolSearchItem, TimeInForceKind, Timeframe,
+    is_live_ibkr_account, snap_to_tick, AccountSnapshot, AccountSummary, Bar, BarEvent,
+    BrokerConfig, BrokerMode, BrokerStatus, LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder,
+    OptionChainSnapshot, OptionChainStrikeRow, OptionExpiryInfo, OptionLegQuote, OptionRightKind,
+    OrderRequest, OrderSide, OrderType, Position, Quote, SymbolSearchItem, TimeInForceKind,
+    Timeframe,
 };
 
 /// Keep strictly below IBKR's default 100 concurrent market data line limit
@@ -35,11 +39,34 @@ const MAX_CONCURRENT_QUOTE_SUBS: usize = 64;
 struct IbkrSubscriptionState {
     quote_tasks: HashMap<String, JoinHandle<()>>,
     active_bar_task: Option<(String, Timeframe, JoinHandle<()>)>,
+    option_chain_tasks: Vec<JoinHandle<()>>,
+}
+
+struct ExpiryChainMeta {
+    trading_class: String,
+    exchange: String,
+    multiplier: u32,
+    is_futures_option: bool,
+    strikes: Vec<f64>,
 }
 
 struct CachedOptionGrid {
+    sec_type: String,
     expiries: Vec<OptionExpiryInfo>,
-    strikes: Vec<f64>,
+    by_expiry: HashMap<String, ExpiryChainMeta>,
+}
+
+/// Preferred IBKR option trading classes for index underlyings (PM-settled 0DTE/weekly first).
+fn preferred_index_option_classes(symbol: &str) -> &'static [&'static str] {
+    match symbol {
+        "SPX" => &["SPXW", "SPX"],
+        "NDX" => &["NDXP", "NDX"],
+        "RUT" => &["RUTW", "RUT"],
+        "VIX" => &["VIXW", "VIX"],
+        "XSP" => &["XSP"],
+        "OEX" => &["OEX", "XEO"],
+        _ => &[],
+    }
 }
 
 pub struct IbkrBroker {
@@ -50,11 +77,15 @@ pub struct IbkrBroker {
     quotes_cache: Arc<RwLock<HashMap<String, Quote>>>,
     macro_cache: Arc<RwLock<Vec<MacroTicker>>>,
     orders_cache: Arc<RwLock<HashMap<i32, OpenOrder>>>,
+    ib_orders_cache: Arc<RwLock<HashMap<i32, (Contract, IbOrder)>>>,
     positions_cache: Arc<RwLock<HashMap<String, Position>>>,
+    position_contracts: Arc<RwLock<HashMap<i32, Contract>>>,
+    option_pos_tasks: Arc<Mutex<HashMap<i32, JoinHandle<()>>>>,
     account_cache: Arc<RwLock<AccountSummary>>,
     active_bar_state: Arc<RwLock<Option<(String, Timeframe, Bar)>>>,
     option_grid_cache: Arc<RwLock<HashMap<String, CachedOptionGrid>>>,
     contract_cache: Arc<RwLock<HashMap<String, Contract>>>,
+    min_tick_cache: Arc<RwLock<HashMap<String, f64>>>,
     bg_tasks: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -67,6 +98,21 @@ fn default_future_exchange(symbol: &str) -> Option<&'static str> {
         "CL" | "MCL" | "NG" | "RB" | "HO" => Some("NYMEX"),
         "GC" | "MGC" | "SI" | "SIL" | "HG" => Some("COMEX"),
         _ => None,
+    }
+}
+
+fn fallback_min_tick_for_symbol(symbol: &str, is_option: bool) -> f64 {
+    if is_option {
+        return 0.01;
+    }
+    match symbol {
+        "MNQ" | "MES" | "NQ" | "ES" => 0.25,
+        "RTY" | "M2K" | "GC" | "MGC" => 0.10,
+        "YM" | "MYM" => 1.0,
+        "CL" | "MCL" => 0.01,
+        "SI" | "SIL" => 0.005,
+        "6E" | "6B" | "6A" | "6C" => 0.00005,
+        _ => 0.01,
     }
 }
 
@@ -89,9 +135,89 @@ fn sec_type_code(sec: &Option<SecurityType>) -> &'static str {
     }
 }
 
+fn is_option_sec_type(sec: &Option<SecurityType>) -> bool {
+    matches!(sec, Some(SecurityType::Option) | Some(SecurityType::FuturesOption))
+}
+
+async fn lookup_cached_min_tick(
+    min_tick_cache: &Arc<RwLock<HashMap<String, f64>>>,
+    symbol: &str,
+    con_id: i32,
+    is_option: bool,
+) -> f64 {
+    let guard = min_tick_cache.read().await;
+    if con_id > 0 {
+        if let Some(&t) = guard.get(&format!("con:{}", con_id)) {
+            if t > 0.0 && t.is_finite() {
+                return t;
+            }
+        }
+    }
+    let sym = symbol.trim().to_uppercase();
+    if let Some(&t) = guard.get(&sym) {
+        if t > 0.0 && t.is_finite() {
+            return t;
+        }
+    }
+    fallback_min_tick_for_symbol(&sym, is_option)
+}
+
+async fn fetch_and_cache_min_tick(
+    client: &Arc<Client>,
+    min_tick_cache: &Arc<RwLock<HashMap<String, f64>>>,
+    contract: &Contract,
+    symbol: &str,
+) -> f64 {
+    let is_opt = matches!(contract.security_type, Some(SecurityType::Option));
+    let con_id = contract.contract_id;
+    let sym = symbol.trim().to_uppercase();
+
+    // Check existing cache first
+    {
+        let guard = min_tick_cache.read().await;
+        if con_id > 0 {
+            if let Some(&t) = guard.get(&format!("con:{}", con_id)) {
+                if t > 0.0 {
+                    return t;
+                }
+            }
+        }
+        if !is_opt {
+            if let Some(&t) = guard.get(&sym) {
+                if t > 0.0 {
+                    return t;
+                }
+            }
+        }
+    }
+
+    if let Ok(Ok(details)) = tokio::time::timeout(
+        Duration::from_secs(4),
+        client.contract_details(contract).fetch(),
+    )
+    .await
+    {
+        if let Some(first) = details.first() {
+            if first.min_tick > 0.0 && first.min_tick.is_finite() {
+                let mut guard = min_tick_cache.write().await;
+                if first.contract.contract_id > 0 {
+                    guard.insert(format!("con:{}", first.contract.contract_id), first.min_tick);
+                }
+                if !is_opt {
+                    guard.insert(sym, first.min_tick);
+                }
+                return first.min_tick;
+            }
+        }
+    }
+
+    fallback_min_tick_for_symbol(&sym, is_opt)
+}
+
 async fn resolve_ib_contract(
     client: &Arc<Client>,
     contract_cache: &Arc<RwLock<HashMap<String, Contract>>>,
+    min_tick_cache: &Arc<RwLock<HashMap<String, f64>>>,
     symbol: &str,
 ) -> Contract {
     let sym = symbol.trim().to_uppercase();
@@ -123,7 +249,7 @@ async fn resolve_ib_contract(
         .await
         {
             let today = Utc::now().date_naive();
-            let mut candidates: Vec<(NaiveDate, Contract)> = details
+            let mut candidates: Vec<(NaiveDate, f64, Contract)> = details
                 .into_iter()
                 .filter_map(|d| {
                     let exp = d.contract.last_trade_date_or_contract_month.as_ref()?.date()?;
@@ -133,14 +259,21 @@ async fn resolve_ib_contract(
                         exp.day() as u32,
                     )?;
                     if nd >= today {
-                        Some((nd, d.contract))
+                        Some((nd, d.min_tick, d.contract))
                     } else {
                         None
                     }
                 })
                 .collect();
-            candidates.sort_by_key(|(nd, _)| *nd);
-            if let Some((_, front)) = candidates.into_iter().next() {
+            candidates.sort_by_key(|(nd, _, _)| *nd);
+            if let Some((_, min_tick, front)) = candidates.into_iter().next() {
+                if min_tick > 0.0 && min_tick.is_finite() {
+                    let mut mt = min_tick_cache.write().await;
+                    mt.insert(sym.clone(), min_tick);
+                    if front.contract_id > 0 {
+                        mt.insert(format!("con:{}", front.contract_id), min_tick);
+                    }
+                }
                 contract_cache.write().await.insert(sym, front.clone());
                 return front;
             }
@@ -155,11 +288,11 @@ async fn resolve_ib_contract(
 async fn discover_contract_fallback(
     client: &Arc<Client>,
     contract_cache: &Arc<RwLock<HashMap<String, Contract>>>,
+    min_tick_cache: &Arc<RwLock<HashMap<String, f64>>>,
     symbol: &str,
 ) -> Option<Contract> {
     let sym = symbol.trim().to_uppercase();
 
-    // Try matching_symbols first for stocks/indexes/ETFs/futures
     if let Ok(Ok(descs)) = tokio::time::timeout(
         Duration::from_secs(4),
         client.matching_symbols(&sym),
@@ -195,6 +328,13 @@ async fn discover_contract_fallback(
                 .await
                 {
                     if let Some(first) = details.first() {
+                        if first.min_tick > 0.0 && first.min_tick.is_finite() {
+                            let mut mt = min_tick_cache.write().await;
+                            mt.insert(sym.clone(), first.min_tick);
+                            if first.contract.contract_id > 0 {
+                                mt.insert(format!("con:{}", first.contract.contract_id), first.min_tick);
+                            }
+                        }
                         let resolved = first.contract.clone();
                         contract_cache.write().await.insert(sym, resolved.clone());
                         return Some(resolved);
@@ -204,7 +344,6 @@ async fn discover_contract_fallback(
         }
     }
 
-    // Try direct future contract_details across major CME Group exchanges
     for exch in ["CME", "CBOT", "NYMEX", "COMEX"] {
         let mut q = Contract::stock(&sym).build();
         q.security_type = Some(SecurityType::Future);
@@ -216,6 +355,13 @@ async fn discover_contract_fallback(
         .await
         {
             if let Some(first) = details.first() {
+                if first.min_tick > 0.0 && first.min_tick.is_finite() {
+                    let mut mt = min_tick_cache.write().await;
+                    mt.insert(sym.clone(), first.min_tick);
+                    if first.contract.contract_id > 0 {
+                        mt.insert(format!("con:{}", first.contract.contract_id), first.min_tick);
+                    }
+                }
                 let resolved = first.contract.clone();
                 contract_cache.write().await.insert(sym, resolved.clone());
                 return Some(resolved);
@@ -259,7 +405,13 @@ impl IbkrBroker {
                 msg
             })?
             .map_err(|e| {
-                let msg = format!("IBKR 握手失败 ({}): {}", addr, e);
+                let raw = e.to_string();
+                let hint = if raw.contains("early eof") || raw.contains("rejected") {
+                    "（服务端在握手前立即断开：请检查目标端口对应的 IB Gateway 实盘实例是否已登录并通过 2FA、是否开启 Socket API，以及 Trusted IPs / 仅本机访问设置）"
+                } else {
+                    ""
+                };
+                let msg = format!("IBKR 握手失败 ({}): {}{}", addr, raw, hint);
                 events.emit_log(LogLevel::Error, "IbkrBroker", &msg);
                 msg
             })?;
@@ -281,16 +433,21 @@ impl IbkrBroker {
         let quotes_cache = Arc::new(RwLock::new(HashMap::new()));
         let macro_cache = Arc::new(RwLock::new(Vec::new()));
         let orders_cache = Arc::new(RwLock::new(HashMap::new()));
+        let ib_orders_cache = Arc::new(RwLock::new(HashMap::new()));
         let positions_cache = Arc::new(RwLock::new(HashMap::new()));
+        let position_contracts = Arc::new(RwLock::new(HashMap::new()));
+        let option_pos_tasks = Arc::new(Mutex::new(HashMap::new()));
         let active_bar_state = Arc::new(RwLock::new(None));
         let option_grid_cache = Arc::new(RwLock::new(HashMap::new()));
         let contract_cache = Arc::new(RwLock::new(HashMap::new()));
+        let min_tick_cache = Arc::new(RwLock::new(HashMap::new()));
 
         let mut initial_summary = AccountSummary::default();
         if let Some(acct) = client.handshake_managed_accounts().first() {
             initial_summary.account_id = acct.clone();
         }
-        let account_cache = Arc::new(RwLock::new(initial_summary));
+        initial_summary.is_live = is_live_ibkr_account(&initial_summary.account_id, config.port);
+        let account_cache = Arc::new(RwLock::new(initial_summary.clone()));
 
         let broker = Arc::new(Self {
             client: client.clone(),
@@ -299,26 +456,36 @@ impl IbkrBroker {
             subs: Mutex::new(IbkrSubscriptionState {
                 quote_tasks: HashMap::new(),
                 active_bar_task: None,
+                option_chain_tasks: Vec::new(),
             }),
             quotes_cache: quotes_cache.clone(),
             macro_cache: macro_cache.clone(),
             orders_cache: orders_cache.clone(),
+            ib_orders_cache: ib_orders_cache.clone(),
             positions_cache: positions_cache.clone(),
+            position_contracts: position_contracts.clone(),
+            option_pos_tasks: option_pos_tasks.clone(),
             account_cache: account_cache.clone(),
             active_bar_state,
             option_grid_cache,
             contract_cache: contract_cache.clone(),
+            min_tick_cache: min_tick_cache.clone(),
             bg_tasks: Mutex::new(Vec::new()),
         });
 
         let notice_task = spawn_notice_monitor(client.clone(), config.clone(), events.clone());
         let order_task = spawn_order_stream(
             client.clone(),
+            config.port,
             orders_cache,
+            ib_orders_cache,
             quotes_cache,
             positions_cache,
+            position_contracts,
+            option_pos_tasks,
             account_cache.clone(),
             contract_cache,
+            min_tick_cache,
             events.clone(),
         );
         let pnl_task = spawn_pnl_stream(client.clone(), account_cache, events.clone());
@@ -335,22 +502,32 @@ impl IbkrBroker {
         }
 
         let server_ver = client.server_version();
+        let env_label = if initial_summary.is_live {
+            "LIVE 实盘"
+        } else {
+            "PAPER 模拟盘"
+        };
         let status = BrokerStatus {
             connected: true,
             mode: BrokerMode::Ibkr,
             host: config.host.clone(),
             port: config.port,
             client_id: config.client_id,
-            message: format!("IBKR 已连接 (server v{})", server_ver),
+            message: format!("IBKR {} 已连接 (server v{})", env_label, server_ver),
         };
         events.emit_status(&status);
         events.emit_log(
-            LogLevel::Success,
+            if initial_summary.is_live {
+                LogLevel::Warn
+            } else {
+                LogLevel::Success
+            },
             "IbkrBroker",
             format!(
-                "已连接 IB Gateway {}:{} (client_id={}, server_v={}, accounts={:?}, md={:?})",
+                "已连接 IB Gateway {}:{} [{}] (client_id={}, server_v={}, accounts={:?}, md={:?})",
                 config.host,
                 config.port,
+                env_label,
                 config.client_id,
                 server_ver,
                 client.handshake_managed_accounts(),
@@ -411,12 +588,17 @@ async fn upsert_macro_ticker(
     events.emit_macro(&guard);
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn refresh_account_and_positions_bg(
     client: Arc<Client>,
+    port: u16,
     quotes_cache: Arc<RwLock<HashMap<String, Quote>>>,
     positions_cache: Arc<RwLock<HashMap<String, Position>>>,
+    position_contracts: Arc<RwLock<HashMap<i32, Contract>>>,
+    option_pos_tasks: Arc<Mutex<HashMap<i32, JoinHandle<()>>>>,
     account_cache: Arc<RwLock<AccountSummary>>,
     contract_cache: Arc<RwLock<HashMap<String, Contract>>>,
+    min_tick_cache: Arc<RwLock<HashMap<String, f64>>>,
     events: EventBridge,
 ) {
     let mut summary = account_cache.read().await.clone();
@@ -458,12 +640,16 @@ async fn refresh_account_and_positions_bg(
             }
         }
     }
+    summary.is_live = is_live_ibkr_account(&summary.account_id, port);
     if summary.net_liq > 1.0 {
         summary.margin_ratio_pct =
             ((summary.maint_margin / summary.net_liq) * 100.0).clamp(0.0, 100.0);
     }
 
     let mut positions_map: HashMap<String, Position> = HashMap::new();
+    let mut held_option_contracts: Vec<(i32, String, Contract)> = Vec::new();
+    let mut contracts_needing_tick: Vec<(String, Contract)> = Vec::new();
+
     if let Ok(mut pos_sub) = client.positions().await {
         let deadline = tokio::time::Instant::now() + Duration::from_secs(4);
         while let Ok(Some(item)) = tokio::time::timeout(
@@ -477,32 +663,204 @@ async fn refresh_account_and_positions_bg(
                     if pos.position.abs() <= 1e-6 {
                         continue;
                     }
-                    // Cache exact IBKR contract (including Futures like MNQ/MES with exchange & expiry)
                     let sym_key = pos.contract.symbol.to_string().to_uppercase();
-                    if !sym_key.is_empty() && !matches!(pos.contract.security_type, Some(SecurityType::Option)) {
-                        let mut routable = pos.contract.clone();
-                        if routable.exchange.to_string().is_empty() {
-                            if matches!(routable.security_type, Some(SecurityType::Future)) {
-                                routable.exchange = Exchange::from(
-                                    default_future_exchange(&sym_key).unwrap_or("CME"),
-                                );
-                            } else {
-                                routable.exchange = Exchange::from("SMART");
-                            }
-                        }
-                        let mut c_guard = contract_cache.write().await;
-                        c_guard.insert(sym_key.clone(), routable.clone());
-                        if !routable.local_symbol.is_empty() {
-                            c_guard.insert(routable.local_symbol.to_uppercase(), routable);
+                    let is_opt = is_option_sec_type(&pos.contract.security_type);
+                    let is_fut = matches!(pos.contract.security_type, Some(SecurityType::Future));
+
+                    let mut routable = pos.contract.clone();
+                    if routable.exchange.to_string().is_empty() {
+                        if is_fut {
+                            routable.exchange =
+                                Exchange::from(default_future_exchange(&sym_key).unwrap_or("CME"));
+                        } else {
+                            routable.exchange = Exchange::from("SMART");
                         }
                     }
 
-                    let mapped = map_ib_position(&pos, &quotes_cache).await;
+                    // Cache exact IBKR Contract by con_id for EVERY held position (Stock / Future / Option)
+                    if routable.contract_id > 0 {
+                        position_contracts
+                            .write()
+                            .await
+                            .insert(routable.contract_id, routable.clone());
+                    }
+
+                    if !sym_key.is_empty() && !is_opt {
+                        let mut c_guard = contract_cache.write().await;
+                        c_guard.insert(sym_key.clone(), routable.clone());
+                        if !routable.local_symbol.is_empty() {
+                            c_guard.insert(routable.local_symbol.to_uppercase(), routable.clone());
+                        }
+                    }
+
+                    if is_fut || is_opt {
+                        contracts_needing_tick.push((sym_key.clone(), routable.clone()));
+                    }
+
+                    let mapped = map_ib_position(&pos, &quotes_cache, &min_tick_cache).await;
+                    if is_opt && routable.contract_id > 0 {
+                        held_option_contracts.push((
+                            routable.contract_id,
+                            mapped.display_symbol.clone(),
+                            routable,
+                        ));
+                    }
                     positions_map.insert(mapped.display_symbol.clone(), mapped);
                 }
                 Ok(SubscriptionItem::Data(PositionUpdate::End)) => break,
                 _ => {}
             }
+        }
+    }
+
+    // Hydrate exact exchange min_tick for held Futures & Options in background without blocking snapshot
+    if !contracts_needing_tick.is_empty() {
+        let c = client.clone();
+        let mt = min_tick_cache.clone();
+        let pc = positions_cache.clone();
+        let qc = quotes_cache.clone();
+        let ev = events.clone();
+        tauri::async_runtime::spawn(async move {
+            let mut updated_any = false;
+            for (sym, contract) in contracts_needing_tick {
+                let tick = fetch_and_cache_min_tick(&c, &mt, &contract, &sym).await;
+                if tick > 0.0 {
+                    let mut p_guard = pc.write().await;
+                    for p in p_guard.values_mut() {
+                        if (contract.contract_id > 0 && p.contract_id == contract.contract_id)
+                            || (!p.is_option && p.symbol == sym)
+                        {
+                            if (p.min_tick - tick).abs() > 1e-9 {
+                                p.min_tick = tick;
+                                updated_any = true;
+                            }
+                        }
+                    }
+                    drop(p_guard);
+
+                    if !is_option_sec_type(&contract.security_type) {
+                        let mut q_guard = qc.write().await;
+                        if let Some(q) = q_guard.get_mut(&sym) {
+                            if (q.min_tick - tick).abs() > 1e-9 {
+                                q.min_tick = tick;
+                                ev.emit_quote(q);
+                            }
+                        }
+                    }
+                }
+            }
+            if updated_any {
+                let mut vec: Vec<Position> = pc.read().await.values().cloned().collect();
+                vec.sort_by(|a, b| a.display_symbol.cmp(&b.display_symbol));
+                ev.emit_positions(&vec);
+            }
+        });
+    }
+
+    // Maintain live mark-to-market streams for held Option positions (auto-cancel closed ones)
+    {
+        let desired_opt_ids: HashSet<i32> = held_option_contracts.iter().map(|(id, _, _)| *id).collect();
+        let mut opt_tasks = option_pos_tasks.lock().await;
+        let stale_ids: Vec<i32> = opt_tasks
+            .keys()
+            .filter(|id| !desired_opt_ids.contains(id))
+            .copied()
+            .collect();
+        for stale_id in stale_ids {
+            if let Some(h) = opt_tasks.remove(&stale_id) {
+                h.abort();
+            }
+        }
+
+        for (con_id, display_sym, opt_contract) in held_option_contracts {
+            if opt_tasks.contains_key(&con_id) {
+                continue;
+            }
+            let c = client.clone();
+            let pc = positions_cache.clone();
+            let ev = events.clone();
+            let handle = tauri::async_runtime::spawn(async move {
+                let Ok(mut sub) = c.market_data(&opt_contract).streaming().subscribe().await else {
+                    return;
+                };
+                let mut bid = 0.0_f64;
+                let mut ask = 0.0_f64;
+                let mut last = 0.0_f64;
+                while let Some(item) = sub.next().await {
+                    if let Ok(SubscriptionItem::Data(tick)) = item {
+                        let mut changed = false;
+                        match tick {
+                            TickTypes::Price(p) if p.price > 0.0 => match p.tick_type {
+                                TickType::Last | TickType::DelayedLast => {
+                                    last = p.price;
+                                    changed = true;
+                                }
+                                TickType::Bid | TickType::DelayedBid => {
+                                    bid = p.price;
+                                    changed = true;
+                                }
+                                TickType::Ask | TickType::DelayedAsk => {
+                                    ask = p.price;
+                                    changed = true;
+                                }
+                                TickType::Close | TickType::DelayedClose if last <= 0.0 => {
+                                    last = p.price;
+                                    changed = true;
+                                }
+                                _ => {}
+                            },
+                            TickTypes::PriceSize(ps) if ps.price > 0.0 => match ps.price_tick_type {
+                                TickType::Last | TickType::DelayedLast => {
+                                    last = ps.price;
+                                    changed = true;
+                                }
+                                TickType::Bid | TickType::DelayedBid => {
+                                    bid = ps.price;
+                                    changed = true;
+                                }
+                                TickType::Ask | TickType::DelayedAsk => {
+                                    ask = ps.price;
+                                    changed = true;
+                                }
+                                TickType::Close | TickType::DelayedClose if last <= 0.0 => {
+                                    last = ps.price;
+                                    changed = true;
+                                }
+                                _ => {}
+                            },
+                            _ => {}
+                        }
+                        if !changed {
+                            continue;
+                        }
+                        let mark = if bid > 0.0 && ask > 0.0 {
+                            (bid + ask) / 2.0
+                        } else if last > 0.0 {
+                            last
+                        } else {
+                            continue;
+                        };
+                        let mut p_guard = pc.write().await;
+                        if let Some(pos) = p_guard.get_mut(&display_sym) {
+                            let mult = pos.multiplier.max(1.0);
+                            pos.market_price = mark;
+                            pos.market_value = mark * pos.quantity * mult;
+                            let cost = pos.avg_cost * pos.quantity * mult;
+                            pos.unrealized_pnl = pos.market_value - cost;
+                            pos.unrealized_pnl_pct = if cost.abs() > 1e-6 {
+                                (pos.unrealized_pnl / cost.abs()) * 100.0
+                            } else {
+                                0.0
+                            };
+                            let mut vec: Vec<Position> = p_guard.values().cloned().collect();
+                            vec.sort_by(|a, b| a.display_symbol.cmp(&b.display_symbol));
+                            drop(p_guard);
+                            ev.emit_positions(&vec);
+                        }
+                    }
+                }
+            });
+            opt_tasks.insert(con_id, handle);
         }
     }
 
@@ -518,16 +876,19 @@ async fn refresh_account_and_positions_bg(
 async fn map_ib_position(
     pos: &ibapi::accounts::Position,
     quotes_cache: &Arc<RwLock<HashMap<String, Quote>>>,
+    min_tick_cache: &Arc<RwLock<HashMap<String, f64>>>,
 ) -> Position {
     let sym = pos.contract.symbol.to_string().to_uppercase();
-    let is_opt = matches!(pos.contract.security_type, Some(SecurityType::Option));
+    let is_opt = is_option_sec_type(&pos.contract.security_type);
     let is_fut = matches!(pos.contract.security_type, Some(SecurityType::Future));
     let sec_type = sec_type_code(&pos.contract.security_type).to_string();
+    let con_id = pos.contract.contract_id;
     let multiplier = pos
         .contract
         .multiplier
         .filter(|m| *m > 0.0 && m.is_finite())
         .unwrap_or(if is_opt { 100.0 } else { 1.0 });
+    let min_tick = lookup_cached_min_tick(min_tick_cache, &sym, con_id, is_opt).await;
 
     let display = if is_opt {
         format!(
@@ -582,8 +943,10 @@ async fn map_ib_position(
         symbol: sym,
         display_symbol: display,
         is_option: is_opt,
+        contract_id: con_id,
         sec_type,
         multiplier,
+        min_tick,
         quantity: pos.position,
         avg_cost: unit_avg_cost,
         market_price,
@@ -649,7 +1012,6 @@ fn spawn_macro_streams(
 ) -> Vec<JoinHandle<()>> {
     let mut handles = Vec::new();
 
-    // Real streaming ETFs for the macro marquee bar
     let etf_specs: &[(&str, &str, &str)] = &[
         ("SPY", "标普500ETF", "SPY"),
         ("QQQ", "纳指100ETF", "QQQ"),
@@ -752,7 +1114,6 @@ fn spawn_macro_streams(
         }));
     }
 
-    // Real CBOE SPX & VIX index refresher using IBKR historical bars (reliable even on delayed Paper feeds)
     let index_client = client.clone();
     let index_cache = macro_cache.clone();
     let index_events = events.clone();
@@ -898,13 +1259,19 @@ fn spawn_notice_monitor(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_order_stream(
     client: Arc<Client>,
+    port: u16,
     orders_cache: Arc<RwLock<HashMap<i32, OpenOrder>>>,
+    ib_orders_cache: Arc<RwLock<HashMap<i32, (Contract, IbOrder)>>>,
     quotes_cache: Arc<RwLock<HashMap<String, Quote>>>,
     positions_cache: Arc<RwLock<HashMap<String, Position>>>,
+    position_contracts: Arc<RwLock<HashMap<i32, Contract>>>,
+    option_pos_tasks: Arc<Mutex<HashMap<i32, JoinHandle<()>>>>,
     account_cache: Arc<RwLock<AccountSummary>>,
     contract_cache: Arc<RwLock<HashMap<String, Contract>>>,
+    min_tick_cache: Arc<RwLock<HashMap<String, f64>>>,
     events: EventBridge,
 ) -> JoinHandle<()> {
     tauri::async_runtime::spawn(async move {
@@ -924,7 +1291,19 @@ fn spawn_order_stream(
             match res {
                 Ok(SubscriptionItem::Data(update)) => match update {
                     OrderUpdate::OpenOrder(data) => {
-                        let mut mapped = map_ib_order_data(&data);
+                        let min_tick = lookup_cached_min_tick(
+                            &min_tick_cache,
+                            &data.contract.symbol.to_string(),
+                            data.contract.contract_id,
+                            matches!(data.contract.security_type, Some(SecurityType::Option)),
+                        )
+                        .await;
+                        let mut mapped = map_ib_order_data(&data, min_tick);
+                        ib_orders_cache
+                            .write()
+                            .await
+                            .insert(mapped.order_id, (data.contract.clone(), data.order.clone()));
+
                         let mut cache = orders_cache.write().await;
                         if let Some(prev) = cache.get(&mapped.order_id) {
                             if prev.filled > mapped.filled {
@@ -961,11 +1340,17 @@ fn spawn_order_stream(
                             let c = client.clone();
                             let qc = quotes_cache.clone();
                             let pc = positions_cache.clone();
+                            let pcon = position_contracts.clone();
+                            let opt_t = option_pos_tasks.clone();
                             let ac = account_cache.clone();
                             let cc = contract_cache.clone();
+                            let mt = min_tick_cache.clone();
                             let ev = events.clone();
                             tauri::async_runtime::spawn(async move {
-                                refresh_account_and_positions_bg(c, qc, pc, ac, cc, ev).await;
+                                refresh_account_and_positions_bg(
+                                    c, port, qc, pc, pcon, opt_t, ac, cc, mt, ev,
+                                )
+                                .await;
                             });
                         }
                     }
@@ -974,7 +1359,7 @@ fn spawn_order_stream(
                             LogLevel::Success,
                             "IbkrExec",
                             format!(
-                                "成交回报: {} {} 股 @ ${:.2} (Order #{})",
+                                "成交回报: {} {} @ ${:.2} (Order #{})",
                                 exec.contract.symbol,
                                 exec.execution.shares,
                                 exec.execution.price,
@@ -984,11 +1369,17 @@ fn spawn_order_stream(
                         let c = client.clone();
                         let qc = quotes_cache.clone();
                         let pc = positions_cache.clone();
+                        let pcon = position_contracts.clone();
+                        let opt_t = option_pos_tasks.clone();
                         let ac = account_cache.clone();
                         let cc = contract_cache.clone();
+                        let mt = min_tick_cache.clone();
                         let ev = events.clone();
                         tauri::async_runtime::spawn(async move {
-                            refresh_account_and_positions_bg(c, qc, pc, ac, cc, ev).await;
+                            refresh_account_and_positions_bg(
+                                c, port, qc, pc, pcon, opt_t, ac, cc, mt, ev,
+                            )
+                            .await;
                         });
                     }
                     _ => {}
@@ -1045,6 +1436,15 @@ impl BrokerClient for IbkrBroker {
             if let Some((_, _, handle)) = subs.active_bar_task.take() {
                 handle.abort();
             }
+            for handle in subs.option_chain_tasks.drain(..) {
+                handle.abort();
+            }
+        }
+        {
+            let mut opt_tasks = self.option_pos_tasks.lock().await;
+            for (_, handle) in opt_tasks.drain() {
+                handle.abort();
+            }
         }
         {
             let mut bg = self.bg_tasks.lock().await;
@@ -1052,7 +1452,6 @@ impl BrokerClient for IbkrBroker {
                 handle.abort();
             }
         }
-        // Explicitly close TCP socket on IB Gateway so reconnecting with the same client_id works cleanly
         self.client.disconnect().await;
         self.events
             .emit_log(LogLevel::Warn, "IbkrBroker", "Disconnected from IB Gateway.");
@@ -1109,19 +1508,24 @@ impl BrokerClient for IbkrBroker {
             let positions_cache = self.positions_cache.clone();
             let active_bar_state = self.active_bar_state.clone();
             let contract_cache = self.contract_cache.clone();
+            let min_tick_cache = self.min_tick_cache.clone();
             let events = self.events.clone();
             let symbol_owned = sym.clone();
 
             let handle = tauri::async_runtime::spawn(async move {
-                let contract = resolve_ib_contract(&client, &contract_cache, &symbol_owned).await;
+                let contract =
+                    resolve_ib_contract(&client, &contract_cache, &min_tick_cache, &symbol_owned)
+                        .await;
                 let is_index = matches!(contract.security_type, Some(SecurityType::Index));
                 let sec_type_str = sec_type_code(&contract.security_type).to_string();
                 let mult = contract
                     .multiplier
                     .filter(|m| *m > 0.0 && m.is_finite())
                     .unwrap_or(1.0);
+                let mut min_tick =
+                    lookup_cached_min_tick(&min_tick_cache, &symbol_owned, contract.contract_id, false)
+                        .await;
 
-                // For CBOE indexes (SPX/VIX), seed real quote from latest IBKR daily bars since delayed bid/ask are -1
                 if is_index {
                     if let Ok(Ok(data)) = tokio::time::timeout(
                         Duration::from_secs(6),
@@ -1163,6 +1567,7 @@ impl BrokerClient for IbkrBroker {
                                 implied_vol: None,
                                 sec_type: sec_type_str.clone(),
                                 multiplier: mult,
+                                min_tick,
                                 session: "INDEX".to_string(),
                                 timestamp: Utc::now().timestamp_millis(),
                             };
@@ -1190,18 +1595,27 @@ impl BrokerClient for IbkrBroker {
                 while let Some(item) = sub.next().await {
                     match item {
                         Ok(SubscriptionItem::Data(tick)) => {
+                            if let TickTypes::RequestParameters(ref rp) = tick {
+                                if rp.min_tick > 0.0 && rp.min_tick.is_finite() {
+                                    min_tick = rp.min_tick;
+                                    min_tick_cache
+                                        .write()
+                                        .await
+                                        .insert(symbol_owned.clone(), rp.min_tick);
+                                }
+                            }
                             if let Some(q) = apply_ib_tick(
                                 &quotes_cache,
                                 &symbol_owned,
                                 &sec_type_str,
                                 mult,
+                                min_tick,
                                 tick,
                             )
                             .await
                             {
                                 events.emit_quote(&q);
 
-                                // 1) Sync watchlist equities into macro bar if present
                                 if q.last > 0.0
                                     && matches!(
                                         q.symbol.as_str(),
@@ -1221,7 +1635,7 @@ impl BrokerClient for IbkrBroker {
                                     .await;
                                 }
 
-                                // 2) Mark-to-market matching stock OR futures position in real time
+                                // Mark-to-market matching stock OR futures position in real time
                                 if q.last > 0.0 {
                                     let mut pos_guard = positions_cache.write().await;
                                     let mut pos_changed = false;
@@ -1249,7 +1663,7 @@ impl BrokerClient for IbkrBroker {
                                     }
                                 }
 
-                                // 3) Drive live incremental K-line bar updates even on delayed Paper feeds
+                                // Drive live incremental K-line bar updates
                                 if q.last > 0.0 {
                                     let mut bar_guard = active_bar_state.write().await;
                                     if let Some((ref active_sym, tf, ref mut bar)) = *bar_guard {
@@ -1340,7 +1754,8 @@ impl BrokerClient for IbkrBroker {
         }
 
         let mut contract =
-            resolve_ib_contract(&self.client, &self.contract_cache, &sym).await;
+            resolve_ib_contract(&self.client, &self.contract_cache, &self.min_tick_cache, &sym)
+                .await;
         let (bar_size, duration) = map_timeframe(timeframe);
 
         let mut attempt_idx = 0u8;
@@ -1429,9 +1844,13 @@ impl BrokerClient for IbkrBroker {
 
                     if retry_no_def {
                         attempt_idx += 1;
-                        if let Some(discovered) =
-                            discover_contract_fallback(&self.client, &self.contract_cache, &sym)
-                                .await
+                        if let Some(discovered) = discover_contract_fallback(
+                            &self.client,
+                            &self.contract_cache,
+                            &self.min_tick_cache,
+                            &sym,
+                        )
+                        .await
                         {
                             self.events.emit_log(
                                 LogLevel::Info,
@@ -1504,9 +1923,13 @@ impl BrokerClient for IbkrBroker {
                     let err_str = sub_err.to_string();
                     if attempt_idx == 0 && err_str.contains("200") {
                         attempt_idx += 1;
-                        if let Some(discovered) =
-                            discover_contract_fallback(&self.client, &self.contract_cache, &sym)
-                                .await
+                        if let Some(discovered) = discover_contract_fallback(
+                            &self.client,
+                            &self.contract_cache,
+                            &self.min_tick_cache,
+                            &sym,
+                        )
+                        .await
                         {
                             contract = discovered;
                             continue;
@@ -1545,9 +1968,10 @@ impl BrokerClient for IbkrBroker {
             .multiplier
             .filter(|m| *m > 0.0 && m.is_finite())
             .unwrap_or(1.0);
+        let min_tick =
+            lookup_cached_min_tick(&self.min_tick_cache, &sym, contract.contract_id, false).await;
         let is_index = matches!(contract.security_type, Some(SecurityType::Index));
 
-        // Ensure active symbol (e.g., clicked MNQ/MES from Positions) also has a live quote subscription
         let mut current_sub_syms: Vec<String> = {
             let subs = self.subs.lock().await;
             subs.quote_tasks.keys().cloned().collect()
@@ -1557,7 +1981,6 @@ impl BrokerClient for IbkrBroker {
             let _ = self.subscribe_quotes(current_sub_syms).await;
         }
 
-        // Ensure quotes_cache has a real price even before streaming ticks arrive (critical for indexes/after-hours/futures)
         if let Some(last_bar) = bars.last() {
             let needs_seed = self
                 .quotes_cache
@@ -1591,6 +2014,7 @@ impl BrokerClient for IbkrBroker {
                     implied_vol: None,
                     sec_type: sec_type_str,
                     multiplier: mult,
+                    min_tick,
                     session: if is_index {
                         "INDEX".to_string()
                     } else if matches!(contract.security_type, Some(SecurityType::Future)) {
@@ -1615,17 +2039,21 @@ impl BrokerClient for IbkrBroker {
     ) -> Result<OptionChainSnapshot, String> {
         let sym = symbol.trim().to_uppercase();
         let underlying_contract =
-            resolve_ib_contract(&self.client, &self.contract_cache, &sym).await;
+            resolve_ib_contract(&self.client, &self.contract_cache, &self.min_tick_cache, &sym)
+                .await;
         let is_index = matches!(underlying_contract.security_type, Some(SecurityType::Index));
-        let is_future = matches!(underlying_contract.security_type, Some(SecurityType::Future));
-        if is_future {
-            return Err(format!(
-                "{} 为期货合约（{}），当前期权链面板仅支持美股正股及指数期权",
-                sym, underlying_contract.local_symbol
-            ));
-        }
+        let is_future = matches!(
+            underlying_contract.security_type,
+            Some(SecurityType::Future) | Some(SecurityType::ContinuousFuture)
+        );
+        let underlying_sec_type = if is_future {
+            "FUT"
+        } else if is_index {
+            "IND"
+        } else {
+            "STK"
+        };
 
-        // Resolve real underlying spot price (never hardcoded!)
         let mut spot = self
             .quotes_cache
             .read()
@@ -1642,7 +2070,11 @@ impl BrokerClient for IbkrBroker {
                     .historical_data(&underlying_contract, BarSize::Day)
                     .duration(2.days())
                     .what_to_show(HistoricalWhatToShow::Trades)
-                    .trading_hours(TradingHours::Regular)
+                    .trading_hours(if is_future {
+                        TradingHours::Extended
+                    } else {
+                        TradingHours::Regular
+                    })
                     .fetch(),
             )
             .await
@@ -1653,16 +2085,25 @@ impl BrokerClient for IbkrBroker {
             }
         }
 
-        // Fetch & cache real IBKR option chain expiries & strikes
-        let cached = self
-            .option_grid_cache
-            .read()
-            .await
-            .get(&sym)
-            .map(|g| (g.expiries.clone(), g.strikes.clone()));
+        let cached = self.option_grid_cache.read().await.get(&sym).map(|g| {
+            let mut map = HashMap::with_capacity(g.by_expiry.len());
+            for (k, v) in &g.by_expiry {
+                map.insert(
+                    k.clone(),
+                    ExpiryChainMeta {
+                        trading_class: v.trading_class.clone(),
+                        exchange: v.exchange.clone(),
+                        multiplier: v.multiplier,
+                        is_futures_option: v.is_futures_option,
+                        strikes: v.strikes.clone(),
+                    },
+                );
+            }
+            (g.sec_type.clone(), g.expiries.clone(), map)
+        });
 
-        let (expiries, all_strikes) = match cached {
-            Some(pair) => pair,
+        let (sec_type_str, expiries, by_expiry) = match cached {
+            Some(triple) => triple,
             None => {
                 let details = tokio::time::timeout(
                     Duration::from_secs(6),
@@ -1672,102 +2113,237 @@ impl BrokerClient for IbkrBroker {
                 .map_err(|_| format!("查询 {} 合约详情超时", sym))?
                 .map_err(|e| format!("查询 {} 合约详情失败: {}", sym, e))?;
 
-                let con_id = details
+                let first_detail = details
                     .first()
-                    .map(|d| d.contract.contract_id)
-                    .filter(|id| *id > 0)
-                    .ok_or_else(|| format!("未找到 {} 的 IBKR 合约 ID", sym))?;
+                    .ok_or_else(|| format!("未找到 {} 的 IBKR 合约详情", sym))?;
+                let con_id = first_detail.contract.contract_id;
+                if con_id <= 0 {
+                    return Err(format!("未找到 {} 的 IBKR 合约 ID", sym));
+                }
 
-                let sec_type = if is_index {
-                    SecurityType::Index
-                } else {
-                    SecurityType::Stock
+                let fut_exchange = {
+                    let ex = first_detail.contract.exchange.to_string();
+                    if ex.is_empty() {
+                        default_future_exchange(&sym).unwrap_or("CME").to_string()
+                    } else {
+                        ex
+                    }
                 };
-                let chains = tokio::time::timeout(
-                    Duration::from_secs(6),
-                    self.client.option_chain(&sym, sec_type, con_id).fetch(),
-                )
-                .await
-                .map_err(|_| format!("拉取 {} 期权链参数超时", sym))?
-                .map_err(|e| format!("拉取 {} 期权链参数失败: {}", sym, e))?;
+                let fut_mult = first_detail
+                    .contract
+                    .multiplier
+                    .filter(|m| *m > 0.0 && m.is_finite())
+                    .map(|m| m.round() as u32)
+                    .unwrap_or(100);
 
-                let best = chains
-                    .iter()
-                    .find(|c| c.exchange.eq_ignore_ascii_case("SMART"))
-                    .or_else(|| chains.iter().max_by_key(|c| c.strikes.len()))
-                    .ok_or_else(|| format!("{} 当前没有可用的 IBKR 期权链", sym))?;
+                let chains = if is_future {
+                    tokio::time::timeout(
+                        Duration::from_secs(6),
+                        self.client
+                            .futures_option_chain(&sym, con_id, fut_exchange.as_str())
+                            .fetch(),
+                    )
+                    .await
+                    .map_err(|_| format!("拉取 {} 期货期权链参数超时", sym))?
+                    .map_err(|e| format!("拉取 {} 期货期权链参数失败: {}", sym, e))?
+                } else {
+                    let sec_type = if is_index {
+                        SecurityType::Index
+                    } else {
+                        SecurityType::Stock
+                    };
+                    tokio::time::timeout(
+                        Duration::from_secs(6),
+                        self.client.option_chain(&sym, sec_type, con_id).fetch(),
+                    )
+                    .await
+                    .map_err(|_| format!("拉取 {} 期权链参数超时", sym))?
+                    .map_err(|e| format!("拉取 {} 期权链参数失败: {}", sym, e))?
+                };
+
+                // Select & prioritize trading classes:
+                // - Indexes (SPX -> SPXW/SPX, NDX -> NDXP/NDX, RUT -> RUTW/RUT, VIX -> VIXW/VIX):
+                //   strictly prefer weekly/PM-settled 0DTE class first, then monthly AM-settled class.
+                // - Futures (ES/MES/NQ/MNQ): merge all FOP chains on the futures exchange (E1A/MS1E/MN1E/etc.)
+                //   keeping the richest strike grid per expiration.
+                // - Stocks/ETFs: prefer primary SMART trading class matching symbol (excludes mini/adjusted 2SPY etc.).
+                let mut selected_chains: Vec<_> = if is_future {
+                    let mut list: Vec<_> = chains.iter().collect();
+                    list.sort_by(|a, b| b.strikes.len().cmp(&a.strikes.len()));
+                    list
+                } else {
+                    let smart_chains: Vec<_> = chains
+                        .iter()
+                        .filter(|c| c.exchange.eq_ignore_ascii_case("SMART"))
+                        .collect();
+                    let pool = if smart_chains.is_empty() {
+                        chains.iter().collect::<Vec<_>>()
+                    } else {
+                        smart_chains
+                    };
+
+                    let pref = preferred_index_option_classes(&sym);
+                    let mut primary: Vec<_> = if !pref.is_empty() {
+                        let mut matched: Vec<_> = pool
+                            .iter()
+                            .copied()
+                            .filter(|c| {
+                                let mult_ok = c.multiplier.is_empty() || c.multiplier == "100";
+                                let tc_up = c.trading_class.to_uppercase();
+                                mult_ok && pref.iter().any(|p| *p == tc_up)
+                            })
+                            .collect();
+                        // Strictly follow preferred order: SPXW before SPX, NDXP before NDX, RUTW before RUT, VIXW before VIX
+                        matched.sort_by_key(|c| {
+                            let tc_up = c.trading_class.to_uppercase();
+                            pref.iter()
+                                .position(|p| *p == tc_up)
+                                .unwrap_or(usize::MAX)
+                        });
+                        matched
+                    } else {
+                        let weekly_tc = format!("{}W", sym);
+                        let mut matched: Vec<_> = pool
+                            .iter()
+                            .copied()
+                            .filter(|c| {
+                                let mult_ok = c.multiplier.is_empty() || c.multiplier == "100";
+                                let tc_up = c.trading_class.to_uppercase();
+                                mult_ok && (tc_up == sym || tc_up == weekly_tc)
+                            })
+                            .collect();
+                        matched.sort_by(|a, b| {
+                            (b.expirations.len() + b.strikes.len())
+                                .cmp(&(a.expirations.len() + a.strikes.len()))
+                        });
+                        matched
+                    };
+
+                    if primary.is_empty() {
+                        if let Some(best) = pool
+                            .iter()
+                            .copied()
+                            .max_by_key(|c| c.expirations.len() + c.strikes.len())
+                        {
+                            primary.push(best);
+                        }
+                    }
+                    primary
+                };
+
+                if selected_chains.is_empty() {
+                    return Err(format!("{} 当前没有可用的 IBKR 期权链", sym));
+                }
 
                 let today = Utc::now().date_naive();
-                let mut dated: Vec<(NaiveDate, String)> = best
-                    .expirations
-                    .iter()
-                    .filter_map(|e| e.date())
-                    .filter_map(|d| {
-                        let nd = NaiveDate::from_ymd_opt(
-                            d.year() as i32,
-                            d.month() as u32,
-                            d.day() as u32,
-                        )?;
-                        if nd >= today {
-                            Some((nd, d.to_string()))
+                let mut by_expiry: HashMap<String, ExpiryChainMeta> = HashMap::new();
+                let mut dated: Vec<(NaiveDate, String, String)> = Vec::new();
+
+                for chain in selected_chains.drain(..) {
+                    let mut strikes = chain.strikes.clone();
+                    strikes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+                    strikes.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
+                    if strikes.is_empty() {
+                        continue;
+                    }
+                    let chain_mult = chain
+                        .multiplier
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|m| *m > 0.0 && m.is_finite())
+                        .map(|m| m.round() as u32)
+                        .unwrap_or(if is_future { fut_mult } else { 100 });
+                    let chain_exch = if chain.exchange.is_empty() {
+                        if is_future {
+                            fut_exchange.clone()
                         } else {
-                            None
+                            "SMART".to_string()
                         }
-                    })
-                    .collect();
-                dated.sort_by_key(|(nd, _)| *nd);
-                dated.dedup_by_key(|(nd, _)| *nd);
+                    } else {
+                        chain.exchange.clone()
+                    };
+
+                    for exp_val in &chain.expirations {
+                        if let Some(d) = exp_val.date() {
+                            if let Some(nd) = NaiveDate::from_ymd_opt(
+                                d.year() as i32,
+                                d.month() as u32,
+                                d.day() as u32,
+                            ) {
+                                if nd >= today {
+                                    let ymd = d.to_string();
+                                    if !by_expiry.contains_key(&ymd) {
+                                        by_expiry.insert(
+                                            ymd.clone(),
+                                            ExpiryChainMeta {
+                                                trading_class: chain.trading_class.clone(),
+                                                exchange: chain_exch.clone(),
+                                                multiplier: chain_mult,
+                                                is_futures_option: is_future,
+                                                strikes: strikes.clone(),
+                                            },
+                                        );
+                                        dated.push((nd, ymd, chain.trading_class.clone()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+
+                dated.sort_by_key(|(nd, _, _)| *nd);
 
                 let exps: Vec<OptionExpiryInfo> = dated
                     .into_iter()
-                    .take(10)
-                    .map(|(nd, ymd)| {
+                    .take(12)
+                    .map(|(nd, ymd, tc)| {
                         let dte = (nd - today).num_days().max(0) as i32;
-                        let day = nd.format("%d").to_string().parse::<u32>().unwrap_or(1);
-                        let month = nd.format("%m").to_string().parse::<u32>().unwrap_or(1);
+                        let day = nd.day();
+                        let month = nd.month();
                         let is_monthly = (15..=21).contains(&day);
+                        let short_date = if nd.year() == today.year() {
+                            format!("{:02}/{:02}", month, day)
+                        } else {
+                            format!("{:02}/{:02}/{:02}", nd.year() % 100, month, day)
+                        };
+                        let label = format!("{} ({}d)", short_date, dte);
                         OptionExpiryInfo {
                             expiry: ymd,
-                            label_zh: if dte == 0 {
-                                format!("{}月{}日 (0DTE)", month, day)
-                            } else if is_monthly {
-                                format!("{}月{}日 ({}天) 月度", month, day, dte)
-                            } else {
-                                format!("{}月{}日 ({}天)", month, day, dte)
-                            },
-                            label_en: if dte == 0 {
-                                format!("{:02}/{:02} (0DTE)", month, day)
-                            } else {
-                                format!(
-                                    "{:02}/{:02} ({}d){}",
-                                    month,
-                                    day,
-                                    dte,
-                                    if is_monthly { " M" } else { "" }
-                                )
-                            },
+                            label_zh: label.clone(),
+                            label_en: label,
                             dte,
                             is_monthly,
+                            trading_class: tc,
                         }
                     })
                     .collect();
 
-                if exps.is_empty() || best.strikes.is_empty() {
+                if exps.is_empty() {
                     return Err(format!("{} 返回的 IBKR 期权到期日或行权价为空", sym));
                 }
 
-                let mut strikes = best.strikes.clone();
-                strikes.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
-                strikes.dedup_by(|a, b| (*a - *b).abs() < 1e-6);
-
+                let mut cache_map = HashMap::with_capacity(by_expiry.len());
+                for (k, v) in &by_expiry {
+                    cache_map.insert(
+                        k.clone(),
+                        ExpiryChainMeta {
+                            trading_class: v.trading_class.clone(),
+                            exchange: v.exchange.clone(),
+                            multiplier: v.multiplier,
+                            is_futures_option: v.is_futures_option,
+                            strikes: v.strikes.clone(),
+                        },
+                    );
+                }
                 self.option_grid_cache.write().await.insert(
                     sym.clone(),
                     CachedOptionGrid {
+                        sec_type: underlying_sec_type.to_string(),
                         expiries: exps.clone(),
-                        strikes: strikes.clone(),
+                        by_expiry: cache_map,
                     },
                 );
-                (exps, strikes)
+                (underlying_sec_type.to_string(), exps, by_expiry)
             }
         };
 
@@ -1775,7 +2351,11 @@ impl BrokerClient for IbkrBroker {
             .and_then(|req| expiries.iter().find(|e| e.expiry == req).cloned())
             .unwrap_or_else(|| expiries[0].clone());
 
-        // Pick 10 real strikes tightly centered around real underlying spot (<= 20 legs total)
+        let meta = by_expiry
+            .get(&selected.expiry)
+            .ok_or_else(|| format!("未找到 {} {} 的期权行权价参数", sym, selected.expiry))?;
+        let all_strikes = &meta.strikes;
+
         let selected_strikes: Vec<f64> = if spot > 0.0 && all_strikes.len() > 10 {
             let closest_idx = all_strikes
                 .iter()
@@ -1793,7 +2373,7 @@ impl BrokerClient for IbkrBroker {
             let start = end.saturating_sub(10);
             all_strikes[start..end].to_vec()
         } else {
-            all_strikes.into_iter().take(10).collect()
+            all_strikes.iter().take(10).copied().collect()
         };
 
         let exp_date: ExpirationDate = selected
@@ -1801,34 +2381,63 @@ impl BrokerClient for IbkrBroker {
             .parse()
             .map_err(|e| format!("Invalid expiry {}: {}", selected.expiry, e))?;
 
-        // Concurrently collect REAL IBKR quotes for each Call & Put leg (2.6s bounded window)
-        let mut leg_tasks = Vec::with_capacity(selected_strikes.len() * 2);
-        for &strike in &selected_strikes {
-            for right_kind in [OptionRightKind::C, OptionRightKind::P] {
-                let client = self.client.clone();
-                let sym_clone = sym.clone();
-                let selected_clone = selected.clone();
-                let exp_clone = exp_date.clone();
-                leg_tasks.push(tauri::async_runtime::spawn(async move {
-                    fetch_real_option_leg(
-                        client,
-                        &sym_clone,
-                        &selected_clone,
-                        exp_clone,
-                        strike,
-                        right_kind,
-                        spot,
-                    )
-                    .await
-                }));
+        // Abort any previous live option chain streaming subscriptions BEFORE opening new ones
+        // (keeps concurrent market data lines cleanly within IBKR's 100-line cap).
+        {
+            let mut subs = self.subs.lock().await;
+            for handle in subs.option_chain_tasks.drain(..) {
+                handle.abort();
             }
         }
 
+        let mut init_receivers = Vec::with_capacity(selected_strikes.len() * 2);
+        let mut live_handles = Vec::with_capacity(selected_strikes.len() * 2);
+        for &strike in &selected_strikes {
+            for right_kind in [OptionRightKind::C, OptionRightKind::P] {
+                let (init_tx, init_rx) = tokio::sync::oneshot::channel();
+                let handle = spawn_streaming_option_leg(
+                    self.client.clone(),
+                    self.events.clone(),
+                    sym.clone(),
+                    meta.trading_class.clone(),
+                    meta.exchange.clone(),
+                    meta.multiplier,
+                    meta.is_futures_option,
+                    selected.clone(),
+                    exp_date.clone(),
+                    strike,
+                    right_kind,
+                    spot,
+                    init_tx,
+                );
+                live_handles.push(handle);
+                init_receivers.push(init_rx);
+            }
+        }
+        {
+            let mut subs = self.subs.lock().await;
+            subs.option_chain_tasks = live_handles;
+        }
+
         let mut leg_map: HashMap<(i64, bool), OptionLegQuote> = HashMap::new();
-        for handle in leg_tasks {
-            if let Ok(leg) = handle.await {
+        let mut spot_hint: Option<f64> = None;
+        let mut permission_warning: Option<String> = None;
+        for rx in init_receivers {
+            if let Ok((leg, und_px, notice_warn)) = rx.await {
+                if spot_hint.is_none() {
+                    spot_hint = und_px.filter(|p| *p > 0.0 && p.is_finite());
+                }
+                if permission_warning.is_none() {
+                    permission_warning = notice_warn;
+                }
                 let key = ((leg.strike * 100.0).round() as i64, leg.right == OptionRightKind::C);
                 leg_map.insert(key, leg);
+            }
+        }
+
+        if spot <= 0.0 {
+            if let Some(und) = spot_hint {
+                spot = und;
             }
         }
 
@@ -1837,15 +2446,46 @@ impl BrokerClient for IbkrBroker {
         let mut total_put_vol: i64 = 0;
         let mut iv_sum = 0.0_f64;
         let mut iv_count = 0usize;
+        let mut quoted_legs = 0usize;
 
         for strike in selected_strikes {
             let k = (strike * 100.0).round() as i64;
-            let call = leg_map.remove(&(k, true)).unwrap_or_else(|| {
-                empty_option_leg(&sym, &selected, strike, OptionRightKind::C, spot)
+            let mut call = leg_map.remove(&(k, true)).unwrap_or_else(|| {
+                empty_option_leg(
+                    &sym,
+                    &meta.trading_class,
+                    &meta.exchange,
+                    meta.multiplier,
+                    meta.is_futures_option,
+                    &selected,
+                    strike,
+                    OptionRightKind::C,
+                    spot,
+                )
             });
-            let put = leg_map.remove(&(k, false)).unwrap_or_else(|| {
-                empty_option_leg(&sym, &selected, strike, OptionRightKind::P, spot)
+            let mut put = leg_map.remove(&(k, false)).unwrap_or_else(|| {
+                empty_option_leg(
+                    &sym,
+                    &meta.trading_class,
+                    &meta.exchange,
+                    meta.multiplier,
+                    meta.is_futures_option,
+                    &selected,
+                    strike,
+                    OptionRightKind::P,
+                    spot,
+                )
             });
+            if spot > 0.0 {
+                call.itm = strike < spot;
+                put.itm = strike > spot;
+            }
+            if call.bid > 0.0 || call.ask > 0.0 || call.last > 0.0 {
+                quoted_legs += 1;
+            }
+            if put.bid > 0.0 || put.ask > 0.0 || put.last > 0.0 {
+                quoted_legs += 1;
+            }
             total_call_vol += call.volume as i64;
             total_put_vol += put.volume as i64;
             if let Some(v) = call.iv {
@@ -1863,6 +2503,19 @@ impl BrokerClient for IbkrBroker {
             rows.push(OptionChainStrikeRow { strike, call, put });
         }
 
+        if quoted_legs == 0 {
+            if let Some(warn) = permission_warning {
+                self.events.emit_log(
+                    LogLevel::Warn,
+                    "IbkrOptions",
+                    format!(
+                        "{} {} ({}) 期权报价为空：{}（若未购买实时 OPRA/CME 期权行情包，请在「系统设置 → 行情与订阅」切换为「延迟/冻结行情」）",
+                        sym, selected.expiry, meta.trading_class, warn
+                    ),
+                );
+            }
+        }
+
         let pcr = if total_call_vol > 0 {
             Some(((total_put_vol as f64 / total_call_vol as f64) * 100.0).round() / 100.0)
         } else {
@@ -1878,9 +2531,11 @@ impl BrokerClient for IbkrBroker {
             LogLevel::Info,
             "IbkrOptions",
             format!(
-                "已从 IBKR 加载 {} {} 真实期权链（{} 档行权价，现价 ${:.2}）。",
+                "已从 IBKR 加载 {} {} ({} · 乘数 {}) 真实期权链（{} 档行权价，现价 ${:.2}）。",
                 sym,
                 selected.expiry,
+                meta.trading_class,
+                meta.multiplier,
                 rows.len(),
                 spot
             ),
@@ -1888,6 +2543,10 @@ impl BrokerClient for IbkrBroker {
 
         Ok(OptionChainSnapshot {
             symbol: sym,
+            sec_type: sec_type_str,
+            trading_class: meta.trading_class.clone(),
+            multiplier: meta.multiplier,
+            is_futures_option: meta.is_futures_option,
             underlying_price: spot,
             iv: avg_iv,
             hv: None,
@@ -1896,6 +2555,14 @@ impl BrokerClient for IbkrBroker {
             selected_expiry: selected.expiry,
             rows,
         })
+    }
+
+    async fn unsubscribe_option_chain(&self) -> Result<(), String> {
+        let mut subs = self.subs.lock().await;
+        for handle in subs.option_chain_tasks.drain(..) {
+            handle.abort();
+        }
+        Ok(())
     }
 
     async fn get_macro_tickers(&self) -> Result<Vec<MacroTicker>, String> {
@@ -1976,45 +2643,235 @@ impl BrokerClient for IbkrBroker {
         Ok(())
     }
 
+    async fn estimate_order_notional(&self, req: &OrderRequest) -> Option<(f64, f64, f64)> {
+        if req.quantity <= 0.0 || !req.quantity.is_finite() {
+            return None;
+        }
+        let sym = req.symbol.trim().to_uppercase();
+
+        let (multiplier, pos_mark_price) = if let Some(cid) = req.contract_id.filter(|id| *id > 0) {
+            let p_guard = self.positions_cache.read().await;
+            let matched = p_guard.values().find(|p| p.contract_id == cid);
+            if let Some(pos) = matched {
+                (pos.multiplier.max(1.0), Some(pos.market_price))
+            } else if let Some(c) = self.position_contracts.read().await.get(&cid) {
+                let m = c
+                    .multiplier
+                    .filter(|v| *v > 0.0)
+                    .unwrap_or(if matches!(c.security_type, Some(SecurityType::Option)) {
+                        100.0
+                    } else {
+                        1.0
+                    });
+                (m, None)
+            } else {
+                (1.0, None)
+            }
+        } else if let Some(ref opt) = req.option_contract {
+            (opt.multiplier.max(1) as f64, None)
+        } else {
+            let contract =
+                resolve_ib_contract(&self.client, &self.contract_cache, &self.min_tick_cache, &sym)
+                    .await;
+            let m = contract
+                .multiplier
+                .filter(|v| *v > 0.0 && v.is_finite())
+                .unwrap_or(1.0);
+            (m, None)
+        };
+
+        let live_quote_price = self.quotes_cache.read().await.get(&sym).and_then(|q| {
+            let px = match req.side {
+                OrderSide::Buy if q.ask > 0.0 => q.ask,
+                OrderSide::Sell if q.bid > 0.0 => q.bid,
+                _ => q.last,
+            };
+            if px > 0.0 {
+                Some(px)
+            } else {
+                None
+            }
+        });
+
+        let ref_price = match req.order_type {
+            OrderType::Lmt => req
+                .limit_price
+                .filter(|p| *p > 0.0)
+                .or(req.estimated_price)
+                .or(pos_mark_price)
+                .or(live_quote_price)?,
+            OrderType::Stp => req
+                .stop_price
+                .filter(|p| *p > 0.0)
+                .or(req.estimated_price)
+                .or(pos_mark_price)
+                .or(live_quote_price)?,
+            OrderType::Mkt | OrderType::Trail => pos_mark_price
+                .filter(|p| *p > 0.0)
+                .or(live_quote_price)
+                .or(req.stop_price.filter(|p| *p > 0.0))
+                .or(req.estimated_price.filter(|p| *p > 0.0))?,
+        };
+
+        let notional = req.quantity * ref_price * multiplier;
+        Some((ref_price, multiplier, notional))
+    }
+
+    async fn estimate_modify_notional(&self, req: &ModifyOrderRequest) -> Option<(f64, f64, f64)> {
+        if req.quantity <= 0.0 || !req.quantity.is_finite() {
+            return None;
+        }
+        let (contract, ib_order) = self.ib_orders_cache.read().await.get(&req.order_id)?.clone();
+        let sym = contract.symbol.to_string().to_uppercase();
+        let is_opt = matches!(contract.security_type, Some(SecurityType::Option));
+        let multiplier = contract
+            .multiplier
+            .filter(|m| *m > 0.0 && m.is_finite())
+            .unwrap_or(if is_opt { 100.0 } else { 1.0 });
+
+        let live_px = self
+            .quotes_cache
+            .read()
+            .await
+            .get(&sym)
+            .map(|q| q.last)
+            .filter(|p| *p > 0.0);
+
+        let ref_price = req
+            .limit_price
+            .filter(|p| *p > 0.0)
+            .or(req.stop_price.filter(|p| *p > 0.0))
+            .or(ib_order.limit_price.filter(|p| *p > 0.0))
+            .or(ib_order.aux_price.filter(|p| *p > 0.0))
+            .or(live_px)?;
+
+        Some((ref_price, multiplier, req.quantity * ref_price * multiplier))
+    }
+
     async fn place_order(&self, req: OrderRequest) -> Result<OpenOrder, String> {
         let sym = req.symbol.trim().to_uppercase();
-        if sym.is_empty() {
+        if sym.is_empty() && req.contract_id.unwrap_or(0) <= 0 {
             return Err("标的代码不能为空".to_string());
         }
-        if req.quantity <= 0.0 {
+        if req.quantity <= 0.0 || !req.quantity.is_finite() {
             return Err("委托数量必须大于 0".to_string());
         }
 
-        let (contract, contract_label, is_option) = if let Some(ref opt) = req.option_contract {
-            let exp: ExpirationDate = opt
-                .expiry
-                .parse()
-                .map_err(|e| format!("Invalid option expiry '{}': {}", opt.expiry, e))?;
-            let right = match opt.right {
-                OptionRightKind::C => OptionRight::Call,
-                OptionRightKind::P => OptionRight::Put,
-            };
-            let right_ch = match opt.right {
-                OptionRightKind::C => "C",
-                OptionRightKind::P => "P",
-            };
-            let label = format!("{} {} {:.1}{}", sym, opt.expiry_label, opt.strike, right_ch);
-            let mut opt_contract = Contract::option(&sym, exp, opt.strike, right);
-            opt_contract.multiplier = Some(opt.multiplier.max(100) as f64);
-            (opt_contract, label, true)
-        } else {
-            let resolved = resolve_ib_contract(&self.client, &self.contract_cache, &sym).await;
-            let label = if matches!(resolved.security_type, Some(SecurityType::Future))
-                && !resolved.local_symbol.is_empty()
-            {
-                format!("{} ({})", sym, resolved.local_symbol)
+        // Resolve exact IBKR Contract (priority: explicit held position con_id -> explicit option -> multi-asset resolver)
+        let (contract, contract_label, is_option) =
+            if let Some(cid) = req.contract_id.filter(|id| *id > 0) {
+                if let Some(cached_pos_contract) =
+                    self.position_contracts.read().await.get(&cid).cloned()
+                {
+                    let is_opt = is_option_sec_type(&cached_pos_contract.security_type);
+                    let is_fut = matches!(
+                        cached_pos_contract.security_type,
+                        Some(SecurityType::Future)
+                    );
+                    let c_sym = cached_pos_contract.symbol.to_string().to_uppercase();
+                    let label = if is_opt {
+                        format!(
+                            "{} {} {:.1}{}",
+                            c_sym,
+                            cached_pos_contract
+                                .last_trade_date_or_contract_month
+                                .as_ref()
+                                .map(|d| d.to_string())
+                                .unwrap_or_default(),
+                            cached_pos_contract.strike.unwrap_or(0.0),
+                            cached_pos_contract
+                                .right
+                                .map(|r| r.as_str())
+                                .unwrap_or("")
+                        )
+                    } else if is_fut && !cached_pos_contract.local_symbol.is_empty() {
+                        format!("{} ({})", c_sym, cached_pos_contract.local_symbol)
+                    } else {
+                        c_sym
+                    };
+                    (cached_pos_contract, label, is_opt)
+                } else {
+                    return Err(format!("未找到持仓合约 con_id={} 的缓存定义，请先刷新持仓", cid));
+                }
+            } else if let Some(ref opt) = req.option_contract {
+                let exp: ExpirationDate = opt
+                    .expiry
+                    .parse()
+                    .map_err(|e| format!("Invalid option expiry '{}': {}", opt.expiry, e))?;
+                let right = match opt.right {
+                    OptionRightKind::C => OptionRight::Call,
+                    OptionRightKind::P => OptionRight::Put,
+                };
+                let right_ch = match opt.right {
+                    OptionRightKind::C => "C",
+                    OptionRightKind::P => "P",
+                };
+                let tc_display = if opt.trading_class.trim().is_empty() {
+                    sym.as_str()
+                } else {
+                    opt.trading_class.trim()
+                };
+                let label = format!("{} {} {:.1}{}", tc_display, opt.expiry_label, opt.strike, right_ch);
+                let mut opt_contract = Contract::option(&sym, exp, opt.strike, right);
+                if opt.is_futures_option {
+                    opt_contract.security_type = Some(SecurityType::FuturesOption);
+                }
+                if !opt.trading_class.trim().is_empty() {
+                    opt_contract.trading_class = opt.trading_class.trim().to_string();
+                }
+                if !opt.exchange.trim().is_empty() {
+                    opt_contract.exchange = Exchange::from(opt.exchange.trim());
+                } else if opt.is_futures_option {
+                    opt_contract.exchange = Exchange::from(default_future_exchange(&sym).unwrap_or("CME"));
+                }
+                opt_contract.multiplier = Some(opt.multiplier.max(1) as f64);
+                (opt_contract, label, true)
             } else {
-                sym.clone()
+                let resolved = resolve_ib_contract(
+                    &self.client,
+                    &self.contract_cache,
+                    &self.min_tick_cache,
+                    &sym,
+                )
+                .await;
+                let label = if matches!(resolved.security_type, Some(SecurityType::Future))
+                    && !resolved.local_symbol.is_empty()
+                {
+                    format!("{} ({})", sym, resolved.local_symbol)
+                } else {
+                    sym.clone()
+                };
+                (resolved, label, false)
             };
-            (resolved, label, false)
-        };
 
-        let mut order = match (req.side, req.order_type) {
+        let resolved_sym = contract.symbol.to_string().to_uppercase();
+        let min_tick = fetch_and_cache_min_tick(
+            &self.client,
+            &self.min_tick_cache,
+            &contract,
+            &resolved_sym,
+        )
+        .await;
+
+        let snapped_limit = req
+            .limit_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+        let snapped_stop = req
+            .stop_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+        let snapped_tp = req
+            .take_profit_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+        let snapped_sl = req
+            .stop_loss_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+
+        // Build parent IBKR Order
+        let mut parent_order = match (req.side, req.order_type) {
             (OrderSide::Buy, OrderType::Mkt) => self
                 .client
                 .order(&contract)
@@ -2023,10 +2880,8 @@ impl BrokerClient for IbkrBroker {
                 .build()
                 .map_err(|e| e.to_string())?,
             (OrderSide::Buy, OrderType::Lmt) => {
-                let price = req
-                    .limit_price
-                    .filter(|p| *p > 0.0)
-                    .ok_or_else(|| "限价单必须输入大于 0 的委托价格".to_string())?;
+                let price =
+                    snapped_limit.ok_or_else(|| "限价单必须输入大于 0 的委托价格".to_string())?;
                 self.client
                     .order(&contract)
                     .buy(req.quantity)
@@ -2035,10 +2890,8 @@ impl BrokerClient for IbkrBroker {
                     .map_err(|e| e.to_string())?
             }
             (OrderSide::Buy, OrderType::Stp) => {
-                let stop_px = req
-                    .stop_price
-                    .filter(|p| *p > 0.0)
-                    .ok_or_else(|| "条件委托必须输入大于 0 的触发价格".to_string())?;
+                let stop_px =
+                    snapped_stop.ok_or_else(|| "止损单必须输入大于 0 的触发价格".to_string())?;
                 self.client
                     .order(&contract)
                     .buy(req.quantity)
@@ -2046,6 +2899,16 @@ impl BrokerClient for IbkrBroker {
                     .build()
                     .map_err(|e| e.to_string())?
             }
+            (OrderSide::Buy, OrderType::Trail) => build_trailing_order(
+                &self.client,
+                &contract,
+                OrderSide::Buy,
+                req.quantity,
+                req.trailing_percent,
+                req.trailing_amount,
+                snapped_stop,
+                min_tick,
+            )?,
             (OrderSide::Sell, OrderType::Mkt) => self
                 .client
                 .order(&contract)
@@ -2054,10 +2917,8 @@ impl BrokerClient for IbkrBroker {
                 .build()
                 .map_err(|e| e.to_string())?,
             (OrderSide::Sell, OrderType::Lmt) => {
-                let price = req
-                    .limit_price
-                    .filter(|p| *p > 0.0)
-                    .ok_or_else(|| "限价单必须输入大于 0 的委托价格".to_string())?;
+                let price =
+                    snapped_limit.ok_or_else(|| "限价单必须输入大于 0 的委托价格".to_string())?;
                 self.client
                     .order(&contract)
                     .sell(req.quantity)
@@ -2066,10 +2927,8 @@ impl BrokerClient for IbkrBroker {
                     .map_err(|e| e.to_string())?
             }
             (OrderSide::Sell, OrderType::Stp) => {
-                let stop_px = req
-                    .stop_price
-                    .filter(|p| *p > 0.0)
-                    .ok_or_else(|| "条件委托必须输入大于 0 的触发价格".to_string())?;
+                let stop_px =
+                    snapped_stop.ok_or_else(|| "止损单必须输入大于 0 的触发价格".to_string())?;
                 self.client
                     .order(&contract)
                     .sell(req.quantity)
@@ -2077,42 +2936,82 @@ impl BrokerClient for IbkrBroker {
                     .build()
                     .map_err(|e| e.to_string())?
             }
+            (OrderSide::Sell, OrderType::Trail) => build_trailing_order(
+                &self.client,
+                &contract,
+                OrderSide::Sell,
+                req.quantity,
+                req.trailing_percent,
+                req.trailing_amount,
+                snapped_stop,
+                min_tick,
+            )?,
         };
 
-        // IBKR rejects Market orders with outside_rth = true; enforce safely
-        let effective_outside_rth = if req.order_type == OrderType::Mkt && req.outside_rth {
-            self.events.emit_log(
-                LogLevel::Warn,
-                "IbkrOrder",
-                "IBKR 不支持市价单在盘前盘后成交，已自动关闭此笔市价单的 Outside RTH 标志。",
-            );
-            false
-        } else {
-            req.outside_rth
-        };
+        // IBKR rejects Market/Trail orders with outside_rth = true; enforce safely
+        let effective_outside_rth =
+            if matches!(req.order_type, OrderType::Mkt | OrderType::Trail) && req.outside_rth {
+                self.events.emit_log(
+                    LogLevel::Warn,
+                    "IbkrOrder",
+                    "IBKR 不支持市价单/跟踪止损单在盘前盘后触发，已自动关闭 Outside RTH 标志。",
+                );
+                false
+            } else {
+                req.outside_rth
+            };
 
-        order.outside_rth = effective_outside_rth;
-        order.tif = match req.tif {
+        let ib_tif = match req.tif {
             TimeInForceKind::Day => TimeInForce::Day,
             TimeInForceKind::Gtc => TimeInForce::GoodTillCanceled,
         };
-        order.transmit = true;
+        parent_order.outside_rth = effective_outside_rth;
+        parent_order.tif = ib_tif.clone();
 
-        let order_id = self.client.next_order_id();
-        order.order_id = order_id;
+        let has_tp = snapped_tp.is_some();
+        let has_sl = snapped_sl.is_some();
+        let has_children = has_tp || has_sl;
 
-        self.client
-            .submit_order(order_id, &contract, &order)
-            .await
-            .map_err(|e| {
-                let msg = format!("IBKR 下单失败 ({}): {}", contract_label, e);
-                self.events.emit_log(LogLevel::Error, "IbkrOrder", &msg);
-                msg
-            })?;
+        // Sanity-check Bracket TP/SL prices against explicit limit entry price to catch accidental inversions
+        if let Some(entry_px) = snapped_limit {
+            if let Some(tp_px) = snapped_tp {
+                if (req.side == OrderSide::Buy && tp_px <= entry_px)
+                    || (req.side == OrderSide::Sell && tp_px >= entry_px)
+                {
+                    return Err(format!(
+                        "止盈价 ${:.2} 方向与主单（{:?} @ ${:.2}）冲突，请检查止盈价格",
+                        tp_px, req.side, entry_px
+                    ));
+                }
+            }
+            if let Some(sl_px) = snapped_sl {
+                if (req.side == OrderSide::Buy && sl_px >= entry_px)
+                    || (req.side == OrderSide::Sell && sl_px <= entry_px)
+                {
+                    return Err(format!(
+                        "止损价 ${:.2} 方向与主单（{:?} @ ${:.2}）冲突，请检查止损价格",
+                        sl_px, req.side, entry_px
+                    ));
+                }
+            }
+        }
 
-        let record = OpenOrder {
-            order_id,
-            symbol: sym,
+        let parent_id = self.client.next_order_id();
+        parent_order.order_id = parent_id;
+        parent_order.transmit = !has_children;
+
+        let exit_side = match req.side {
+            OrderSide::Buy => OrderSide::Sell,
+            OrderSide::Sell => OrderSide::Buy,
+        };
+
+        let mut bundle: Vec<(i32, IbOrder, OpenOrder)> = Vec::new();
+        let now_ms = Utc::now().timestamp_millis();
+
+        let parent_record = OpenOrder {
+            order_id: parent_id,
+            parent_id: 0,
+            symbol: resolved_sym.clone(),
             contract_label: contract_label.clone(),
             is_option,
             side: req.side,
@@ -2120,36 +3019,355 @@ impl BrokerClient for IbkrBroker {
             quantity: req.quantity,
             filled: 0.0,
             remaining: req.quantity,
-            limit_price: req.limit_price,
-            stop_price: req.stop_price,
+            limit_price: snapped_limit,
+            stop_price: snapped_stop,
             avg_fill_price: None,
+            trailing_amount: req.trailing_amount.filter(|v| *v > 0.0),
+            trailing_percent: req.trailing_percent.filter(|v| *v > 0.0),
+            min_tick,
+            oca_group: String::new(),
             tif: req.tif,
             outside_rth: effective_outside_rth,
             status: "PreSubmitted".to_string(),
-            timestamp: Utc::now().timestamp_millis(),
+            timestamp: now_ms,
+        };
+        bundle.push((parent_id, parent_order, parent_record.clone()));
+
+        let oca_group_name = if has_tp && has_sl {
+            format!("BRK-{}", parent_id)
+        } else {
+            String::new()
         };
 
-        self.orders_cache
-            .write()
-            .await
-            .insert(order_id, record.clone());
-        self.events.emit_order(&record);
+        if let Some(tp_px) = snapped_tp {
+            let tp_id = self.client.next_order_id();
+            let mut tp_order = match exit_side {
+                OrderSide::Buy => self
+                    .client
+                    .order(&contract)
+                    .buy(req.quantity)
+                    .limit(tp_px)
+                    .parent(parent_id)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+                OrderSide::Sell => self
+                    .client
+                    .order(&contract)
+                    .sell(req.quantity)
+                    .limit(tp_px)
+                    .parent(parent_id)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            };
+            tp_order.order_id = tp_id;
+            tp_order.tif = ib_tif.clone();
+            tp_order.outside_rth = effective_outside_rth;
+            if !oca_group_name.is_empty() {
+                tp_order.oca_group = oca_group_name.clone();
+                tp_order.oca_type = OcaType::CancelWithBlock;
+            }
+            tp_order.transmit = !has_sl;
+
+            let tp_rec = OpenOrder {
+                order_id: tp_id,
+                parent_id,
+                symbol: resolved_sym.clone(),
+                contract_label: format!("{} [止盈]", contract_label),
+                is_option,
+                side: exit_side,
+                order_type: OrderType::Lmt,
+                quantity: req.quantity,
+                filled: 0.0,
+                remaining: req.quantity,
+                limit_price: Some(tp_px),
+                stop_price: None,
+                avg_fill_price: None,
+                trailing_amount: None,
+                trailing_percent: None,
+                min_tick,
+                oca_group: oca_group_name.clone(),
+                tif: req.tif,
+                outside_rth: effective_outside_rth,
+                status: "PreSubmitted".to_string(),
+                timestamp: now_ms,
+            };
+            bundle.push((tp_id, tp_order, tp_rec));
+        }
+
+        if let Some(sl_px) = snapped_sl {
+            let sl_id = self.client.next_order_id();
+            let mut sl_order = match exit_side {
+                OrderSide::Buy => self
+                    .client
+                    .order(&contract)
+                    .buy(req.quantity)
+                    .stop(sl_px)
+                    .parent(parent_id)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+                OrderSide::Sell => self
+                    .client
+                    .order(&contract)
+                    .sell(req.quantity)
+                    .stop(sl_px)
+                    .parent(parent_id)
+                    .build()
+                    .map_err(|e| e.to_string())?,
+            };
+            sl_order.order_id = sl_id;
+            sl_order.tif = ib_tif;
+            sl_order.outside_rth = false;
+            if !oca_group_name.is_empty() {
+                sl_order.oca_group = oca_group_name.clone();
+                sl_order.oca_type = OcaType::CancelWithBlock;
+            }
+            sl_order.transmit = true;
+
+            let sl_rec = OpenOrder {
+                order_id: sl_id,
+                parent_id,
+                symbol: resolved_sym.clone(),
+                contract_label: format!("{} [止损]", contract_label),
+                is_option,
+                side: exit_side,
+                order_type: OrderType::Stp,
+                quantity: req.quantity,
+                filled: 0.0,
+                remaining: req.quantity,
+                limit_price: None,
+                stop_price: Some(sl_px),
+                avg_fill_price: None,
+                trailing_amount: None,
+                trailing_percent: None,
+                min_tick,
+                oca_group: oca_group_name.clone(),
+                tif: req.tif,
+                outside_rth: false,
+                status: "PreSubmitted".to_string(),
+                timestamp: now_ms,
+            };
+            bundle.push((sl_id, sl_order, sl_rec));
+        }
+
+        if bundle.len() == 1 {
+            let (oid, ref ib_ord, _) = bundle[0];
+            self.client
+                .submit_order(oid, &contract, ib_ord)
+                .await
+                .map_err(|e| {
+                    let msg = format!("IBKR 下单失败 ({}): {}", contract_label, e);
+                    self.events.emit_log(LogLevel::Error, "IbkrOrder", &msg);
+                    msg
+                })?;
+        } else {
+            let submit_refs: Vec<(i32, &Contract, &IbOrder)> = bundle
+                .iter()
+                .map(|(oid, ib_ord, _)| (*oid, &contract, ib_ord))
+                .collect();
+            self.client.submit_orders(submit_refs).await.map_err(|e| {
+                let msg = format!("IBKR 组合单提交失败 ({}): {}", contract_label, e);
+                self.events.emit_log(LogLevel::Error, "IbkrOrder", &msg);
+                msg
+            })?;
+        }
+
+        for (oid, ib_ord, rec) in bundle {
+            self.ib_orders_cache
+                .write()
+                .await
+                .insert(oid, (contract.clone(), ib_ord));
+            self.orders_cache.write().await.insert(oid, rec.clone());
+            self.events.emit_order(&rec);
+        }
+
+        let bracket_note = match (snapped_tp, snapped_sl) {
+            (Some(tp), Some(sl)) => format!(" · 止盈 ${:.2} / 止损 ${:.2}", tp, sl),
+            (Some(tp), None) => format!(" · 止盈 ${:.2}", tp),
+            (None, Some(sl)) => format!(" · 止损 ${:.2}", sl),
+            (None, None) => String::new(),
+        };
         self.events.emit_log(
             LogLevel::Info,
             "IbkrOrder",
             format!(
-                "已提交 IBKR 订单 #{} ({:?} {} {} {:?} {:?}{})",
-                order_id,
+                "已提交 IBKR 订单 #{} ({:?} {} {} {:?} {:?} [Tick {}]{}{})",
+                parent_id,
                 req.side,
                 req.quantity,
                 contract_label,
                 req.order_type,
                 req.tif,
-                if effective_outside_rth { " [EXT]" } else { "" }
+                min_tick,
+                if effective_outside_rth { " [EXT]" } else { "" },
+                bracket_note
             ),
         );
 
-        Ok(record)
+        Ok(parent_record)
+    }
+
+    async fn modify_order(&self, req: ModifyOrderRequest) -> Result<OpenOrder, String> {
+        if req.quantity <= 0.0 || !req.quantity.is_finite() {
+            return Err("改单数量必须大于 0".to_string());
+        }
+
+        let (contract, mut ib_order) = self
+            .ib_orders_cache
+            .read()
+            .await
+            .get(&req.order_id)
+            .cloned()
+            .ok_or_else(|| {
+                format!(
+                    "未找到活动订单 #{} 的 IBKR 合约缓存，请先刷新挂单列表",
+                    req.order_id
+                )
+            })?;
+
+        let existing_meta = self.orders_cache.read().await.get(&req.order_id).cloned();
+        if let Some(ref ex) = existing_meta {
+            if req.quantity < ex.filled {
+                return Err(format!(
+                    "改单数量 ({}) 不能小于已成交数量 ({})",
+                    req.quantity, ex.filled
+                ));
+            }
+        }
+
+        let sym = contract.symbol.to_string().to_uppercase();
+        let min_tick =
+            fetch_and_cache_min_tick(&self.client, &self.min_tick_cache, &contract, &sym).await;
+
+        let snapped_limit = req
+            .limit_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+        let snapped_stop = req
+            .stop_price
+            .filter(|p| *p > 0.0)
+            .map(|p| snap_to_tick(p, min_tick));
+
+        ib_order.order_id = req.order_id;
+        ib_order.total_quantity = req.quantity;
+        match ib_order.order_type {
+            Some(IbOrderType::Limit) | None => {
+                if let Some(lmt) = snapped_limit {
+                    ib_order.limit_price = Some(lmt);
+                }
+            }
+            Some(IbOrderType::Stop) => {
+                if let Some(stp) = snapped_stop {
+                    ib_order.aux_price = Some(stp);
+                }
+            }
+            Some(IbOrderType::StopLimit) => {
+                if let Some(lmt) = snapped_limit {
+                    ib_order.limit_price = Some(lmt);
+                }
+                if let Some(stp) = snapped_stop {
+                    ib_order.aux_price = Some(stp);
+                }
+            }
+            Some(IbOrderType::TrailingStop) => {
+                if let Some(stp) = snapped_stop {
+                    ib_order.trail_stop_price = Some(stp);
+                }
+            }
+            _ => {}
+        }
+
+        ib_order.tif = match req.tif {
+            TimeInForceKind::Day => TimeInForce::Day,
+            TimeInForceKind::Gtc => TimeInForce::GoodTillCanceled,
+        };
+        let effective_outside_rth =
+            if matches!(
+                ib_order.order_type,
+                Some(IbOrderType::Market) | Some(IbOrderType::TrailingStop)
+            ) {
+                false
+            } else {
+                req.outside_rth
+            };
+        ib_order.outside_rth = effective_outside_rth;
+        ib_order.transmit = true;
+
+        self.client
+            .submit_order(req.order_id, &contract, &ib_order)
+            .await
+            .map_err(|e| {
+                let msg = format!("IBKR 改单 #{} 失败: {}", req.order_id, e);
+                self.events.emit_log(LogLevel::Error, "IbkrOrder", &msg);
+                msg
+            })?;
+
+        self.ib_orders_cache
+            .write()
+            .await
+            .insert(req.order_id, (contract.clone(), ib_order.clone()));
+
+        let updated = {
+            let mut cache = self.orders_cache.write().await;
+            let entry = cache.entry(req.order_id).or_insert_with(|| OpenOrder {
+                order_id: req.order_id,
+                parent_id: ib_order.parent_id,
+                symbol: sym.clone(),
+                contract_label: sym.clone(),
+                is_option: matches!(contract.security_type, Some(SecurityType::Option)),
+                side: match ib_order.action {
+                    Action::Buy => OrderSide::Buy,
+                    _ => OrderSide::Sell,
+                },
+                order_type: match ib_order.order_type {
+                    Some(IbOrderType::Market) => OrderType::Mkt,
+                    Some(IbOrderType::Stop) => OrderType::Stp,
+                    Some(IbOrderType::TrailingStop) => OrderType::Trail,
+                    _ => OrderType::Lmt,
+                },
+                quantity: req.quantity,
+                filled: 0.0,
+                remaining: req.quantity,
+                limit_price: ib_order.limit_price,
+                stop_price: ib_order.aux_price.or(ib_order.trail_stop_price),
+                avg_fill_price: None,
+                trailing_amount: None,
+                trailing_percent: ib_order.trailing_percent,
+                min_tick,
+                oca_group: ib_order.oca_group.clone(),
+                tif: req.tif,
+                outside_rth: effective_outside_rth,
+                status: "Submitted".to_string(),
+                timestamp: Utc::now().timestamp_millis(),
+            });
+            entry.quantity = req.quantity;
+            entry.remaining = (req.quantity - entry.filled).max(0.0);
+            if let Some(lmt) = snapped_limit {
+                entry.limit_price = Some(lmt);
+            }
+            if let Some(stp) = snapped_stop {
+                entry.stop_price = Some(stp);
+            }
+            entry.tif = req.tif;
+            entry.outside_rth = effective_outside_rth;
+            entry.min_tick = min_tick;
+            entry.timestamp = Utc::now().timestamp_millis();
+            entry.clone()
+        };
+
+        self.events.emit_order(&updated);
+        self.events.emit_log(
+            LogLevel::Success,
+            "IbkrOrder",
+            format!(
+                "已修改订单 #{} ({} 数量 {} / 价格 {:?} / {:?})",
+                req.order_id,
+                updated.contract_label,
+                updated.quantity,
+                updated.limit_price.or(updated.stop_price),
+                updated.tif
+            ),
+        );
+        Ok(updated)
     }
 
     async fn cancel_order(&self, order_id: i32) -> Result<(), String> {
@@ -2175,10 +3393,14 @@ impl BrokerClient for IbkrBroker {
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, String> {
         refresh_account_and_positions_bg(
             self.client.clone(),
+            self.config.port,
             self.quotes_cache.clone(),
             self.positions_cache.clone(),
+            self.position_contracts.clone(),
+            self.option_pos_tasks.clone(),
             self.account_cache.clone(),
             self.contract_cache.clone(),
+            self.min_tick_cache.clone(),
             self.events.clone(),
         )
         .await;
@@ -2193,7 +3415,18 @@ impl BrokerClient for IbkrBroker {
             {
                 match item {
                     Ok(SubscriptionItem::Data(Orders::OpenOrder(data))) => {
-                        let mapped = map_ib_order_data(&data);
+                        let min_tick = lookup_cached_min_tick(
+                            &self.min_tick_cache,
+                            &data.contract.symbol.to_string(),
+                            data.contract.contract_id,
+                            matches!(data.contract.security_type, Some(SecurityType::Option)),
+                        )
+                        .await;
+                        let mapped = map_ib_order_data(&data, min_tick);
+                        self.ib_orders_cache
+                            .write()
+                            .await
+                            .insert(mapped.order_id, (data.contract.clone(), data.order.clone()));
                         self.orders_cache
                             .write()
                             .await
@@ -2237,8 +3470,54 @@ impl BrokerClient for IbkrBroker {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_trailing_order(
+    client: &Client,
+    contract: &Contract,
+    side: OrderSide,
+    quantity: f64,
+    trailing_percent: Option<f64>,
+    trailing_amount: Option<f64>,
+    initial_stop: Option<f64>,
+    min_tick: f64,
+) -> Result<IbOrder, String> {
+    let trail = if let Some(pct) = trailing_percent.filter(|p| *p > 0.0 && *p < 100.0) {
+        TrailBy::Percent(pct)
+    } else if let Some(amt) = trailing_amount.filter(|a| *a > 0.0) {
+        TrailBy::Amount(snap_to_tick(amt, min_tick))
+    } else {
+        return Err("跟踪止损单必须输入大于 0 的跟踪比例 (%) 或跟踪价差 ($)".to_string());
+    };
+
+    // Build with ibapi OrderBuilder; if user omitted explicit initial stop, clear trail_stop_price so TWS anchors to live market
+    let seed_stop = initial_stop.unwrap_or(1.0);
+    let mut order = match side {
+        OrderSide::Buy => client
+            .order(contract)
+            .buy(quantity)
+            .trailing_stop(trail, seed_stop)
+            .build()
+            .map_err(|e| e.to_string())?,
+        OrderSide::Sell => client
+            .order(contract)
+            .sell(quantity)
+            .trailing_stop(trail, seed_stop)
+            .build()
+            .map_err(|e| e.to_string())?,
+    };
+    if initial_stop.is_none() {
+        order.trail_stop_price = None;
+    }
+    Ok(order)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn empty_option_leg(
     symbol: &str,
+    trading_class: &str,
+    exchange: &str,
+    multiplier: u32,
+    is_futures_option: bool,
     exp: &OptionExpiryInfo,
     strike: f64,
     right: OptionRightKind,
@@ -2252,9 +3531,23 @@ fn empty_option_leg(
         OptionRightKind::C => spot > 0.0 && strike < spot,
         OptionRightKind::P => spot > 0.0 && strike > spot,
     };
+    let tc = if trading_class.is_empty() {
+        symbol
+    } else {
+        trading_class
+    };
+    let exch = if exchange.is_empty() {
+        "SMART"
+    } else {
+        exchange
+    };
     OptionLegQuote {
-        contract_key: format!("{}-{}-{:.2}-{}", symbol, exp.expiry, strike, right_code),
+        contract_key: format!("{}-{}-{:.2}-{}", tc, exp.expiry, strike, right_code),
         symbol: symbol.to_string(),
+        trading_class: tc.to_string(),
+        exchange: exch.to_string(),
+        is_futures_option,
+        multiplier: multiplier.max(1),
         expiry: exp.expiry.clone(),
         expiry_label_zh: exp.label_zh.clone(),
         expiry_label_en: exp.label_en.clone(),
@@ -2277,125 +3570,300 @@ fn empty_option_leg(
     }
 }
 
-async fn fetch_real_option_leg(
+#[allow(clippy::too_many_arguments)]
+fn spawn_streaming_option_leg(
     client: Arc<Client>,
-    symbol: &str,
-    exp: &OptionExpiryInfo,
+    events: EventBridge,
+    symbol: String,
+    trading_class: String,
+    exchange: String,
+    multiplier: u32,
+    is_futures_option: bool,
+    exp: OptionExpiryInfo,
     exp_date: ExpirationDate,
     strike: f64,
     right_kind: OptionRightKind,
     spot: f64,
-) -> OptionLegQuote {
-    let mut leg = empty_option_leg(symbol, exp, strike, right_kind, spot);
-    let ib_right = match right_kind {
-        OptionRightKind::C => OptionRight::Call,
-        OptionRightKind::P => OptionRight::Put,
-    };
-    let mut contract = Contract::option(symbol, exp_date, strike, ib_right);
-    contract.multiplier = Some(100.0);
+    init_tx: tokio::sync::oneshot::Sender<(OptionLegQuote, Option<f64>, Option<String>)>,
+) -> JoinHandle<()> {
+    tauri::async_runtime::spawn(async move {
+        let mut leg = empty_option_leg(
+            &symbol,
+            &trading_class,
+            &exchange,
+            multiplier,
+            is_futures_option,
+            &exp,
+            strike,
+            right_kind,
+            spot,
+        );
+        let ib_right = match right_kind {
+            OptionRightKind::C => OptionRight::Call,
+            OptionRightKind::P => OptionRight::Put,
+        };
+        let mut contract = Contract::option(&symbol, exp_date, strike, ib_right);
+        if is_futures_option {
+            contract.security_type = Some(SecurityType::FuturesOption);
+        }
+        if !trading_class.is_empty() {
+            contract.trading_class = trading_class.clone();
+        }
+        if !exchange.is_empty() {
+            contract.exchange = Exchange::from(exchange.as_str());
+        }
+        contract.multiplier = Some(multiplier.max(1) as f64);
 
-    let Ok(mut sub) = client.market_data(&contract).streaming().subscribe().await else {
-        return leg;
-    };
+        let Ok(mut sub) = client
+            .market_data(&contract)
+            .generic_ticks([100u16, 101u16])
+            .streaming()
+            .subscribe()
+            .await
+        else {
+            let _ = init_tx.send((leg, None, None));
+            return;
+        };
 
-    let deadline = tokio::time::Instant::now() + Duration::from_millis(2400);
-    let mut close_fallback = 0.0_f64;
+        let mut init_tx_opt = Some(init_tx);
+        let warmup_deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        let mut close_fallback = 0.0_f64;
+        let mut model_price_fallback = 0.0_f64;
+        let mut underlying_hint: Option<f64> = None;
+        let mut notice_warn: Option<String> = None;
+        let mut last_emit = tokio::time::Instant::now() - Duration::from_secs(1);
 
-    while let Ok(Some(item)) = tokio::time::timeout(
-        deadline.saturating_duration_since(tokio::time::Instant::now()),
-        sub.next(),
-    )
-    .await
-    {
-        if let Ok(SubscriptionItem::Data(tick)) = item {
-            match tick {
-                TickTypes::Price(p) if p.price > 0.0 => match p.tick_type {
-                    TickType::Bid | TickType::DelayedBid => leg.bid = p.price,
-                    TickType::Ask | TickType::DelayedAsk => leg.ask = p.price,
-                    TickType::Last | TickType::DelayedLast => leg.last = p.price,
-                    TickType::Close | TickType::DelayedClose => close_fallback = p.price,
-                    _ => {}
-                },
-                TickTypes::Size(s) if s.size >= 0.0 => match s.tick_type {
-                    TickType::BidSize | TickType::DelayedBidSize => leg.bid_size = s.size as i32,
-                    TickType::AskSize | TickType::DelayedAskSize => leg.ask_size = s.size as i32,
-                    TickType::Volume | TickType::DelayedVolume => leg.volume = s.size as i32,
-                    TickType::OptionCallOpenInterest | TickType::OptionPutOpenInterest => {
-                        leg.open_interest = s.size as i32;
+        let finalize_last =
+            |leg: &mut OptionLegQuote, close_fb: f64, model_fb: f64, und_hint: Option<f64>| {
+                if let Some(u) = und_hint {
+                    if u > 0.0 {
+                        leg.itm = match leg.right {
+                            OptionRightKind::C => leg.strike < u,
+                            OptionRightKind::P => leg.strike > u,
+                        };
                     }
-                    _ => {}
-                },
-                TickTypes::PriceSize(ps) => {
-                    if ps.price > 0.0 {
-                        match ps.price_tick_type {
-                            TickType::Bid | TickType::DelayedBid => leg.bid = ps.price,
-                            TickType::Ask | TickType::DelayedAsk => leg.ask = ps.price,
-                            TickType::Last | TickType::DelayedLast => leg.last = ps.price,
-                            TickType::Close | TickType::DelayedClose => close_fallback = ps.price,
-                            _ => {}
-                        }
+                }
+                if leg.last <= 0.0 {
+                    if leg.bid > 0.0 && leg.ask > 0.0 {
+                        leg.last = ((leg.bid + leg.ask) / 2.0 * 100.0).round() / 100.0;
+                    } else if close_fb > 0.0 {
+                        leg.last = close_fb;
+                    } else if model_fb > 0.0 {
+                        leg.last = (model_fb * 100.0).round() / 100.0;
                     }
-                    if ps.size >= 0.0 {
-                        match ps.size_tick_type {
-                            TickType::BidSize | TickType::DelayedBidSize => {
-                                leg.bid_size = ps.size as i32
+                }
+            };
+
+        loop {
+            let next_item = if init_tx_opt.is_some() {
+                let rem = warmup_deadline.saturating_duration_since(tokio::time::Instant::now());
+                if rem.is_zero() {
+                    finalize_last(&mut leg, close_fallback, model_price_fallback, underlying_hint);
+                    if let Some(tx) = init_tx_opt.take() {
+                        let _ = tx.send((leg.clone(), underlying_hint, notice_warn.clone()));
+                    }
+                    sub.next().await
+                } else {
+                    match tokio::time::timeout(rem, sub.next()).await {
+                        Ok(item) => item,
+                        Err(_) => {
+                            finalize_last(
+                                &mut leg,
+                                close_fallback,
+                                model_price_fallback,
+                                underlying_hint,
+                            );
+                            if let Some(tx) = init_tx_opt.take() {
+                                let _ = tx.send((leg.clone(), underlying_hint, notice_warn.clone()));
                             }
-                            TickType::AskSize | TickType::DelayedAskSize => {
-                                leg.ask_size = ps.size as i32
-                            }
-                            TickType::Volume | TickType::DelayedVolume => {
-                                leg.volume = ps.size as i32
-                            }
-                            _ => {}
+                            continue;
                         }
                     }
                 }
-                TickTypes::OptionComputation(opt) => {
-                    if let Some(iv) = opt.implied_volatility {
-                        if iv > 0.0 && iv < 50.0 {
-                            leg.iv = Some((iv * 1000.0).round() / 10.0);
+            } else {
+                sub.next().await
+            };
+
+            let Some(item) = next_item else {
+                break;
+            };
+
+            let mut changed = false;
+            match item {
+                Ok(SubscriptionItem::Data(tick)) => {
+                    match tick {
+                        TickTypes::Price(p) if p.price > 0.0 => match p.tick_type {
+                            TickType::Bid | TickType::DelayedBid => {
+                                leg.bid = p.price;
+                                changed = true;
+                            }
+                            TickType::Ask | TickType::DelayedAsk => {
+                                leg.ask = p.price;
+                                changed = true;
+                            }
+                            TickType::Last | TickType::DelayedLast => {
+                                leg.last = p.price;
+                                changed = true;
+                            }
+                            TickType::Close | TickType::DelayedClose => {
+                                close_fallback = p.price;
+                                changed = true;
+                            }
+                            _ => {}
+                        },
+                        TickTypes::Size(s) if s.size >= 0.0 => match s.tick_type {
+                            TickType::BidSize | TickType::DelayedBidSize => {
+                                leg.bid_size = s.size as i32;
+                                changed = true;
+                            }
+                            TickType::AskSize | TickType::DelayedAskSize => {
+                                leg.ask_size = s.size as i32;
+                                changed = true;
+                            }
+                            TickType::Volume | TickType::DelayedVolume => {
+                                leg.volume = s.size as i32;
+                                changed = true;
+                            }
+                            TickType::OptionCallOpenInterest | TickType::OptionPutOpenInterest => {
+                                leg.open_interest = s.size as i32;
+                                changed = true;
+                            }
+                            _ => {}
+                        },
+                        TickTypes::PriceSize(ps) => {
+                            if ps.price > 0.0 {
+                                match ps.price_tick_type {
+                                    TickType::Bid | TickType::DelayedBid => {
+                                        leg.bid = ps.price;
+                                        changed = true;
+                                    }
+                                    TickType::Ask | TickType::DelayedAsk => {
+                                        leg.ask = ps.price;
+                                        changed = true;
+                                    }
+                                    TickType::Last | TickType::DelayedLast => {
+                                        leg.last = ps.price;
+                                        changed = true;
+                                    }
+                                    TickType::Close | TickType::DelayedClose => {
+                                        close_fallback = ps.price;
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            if ps.size >= 0.0 {
+                                match ps.size_tick_type {
+                                    TickType::BidSize | TickType::DelayedBidSize => {
+                                        leg.bid_size = ps.size as i32;
+                                        changed = true;
+                                    }
+                                    TickType::AskSize | TickType::DelayedAskSize => {
+                                        leg.ask_size = ps.size as i32;
+                                        changed = true;
+                                    }
+                                    TickType::Volume | TickType::DelayedVolume => {
+                                        leg.volume = ps.size as i32;
+                                        changed = true;
+                                    }
+                                    _ => {}
+                                }
+                            }
                         }
-                    }
-                    if let Some(d) = opt.delta {
-                        if d.is_finite() && d.abs() <= 1.0 {
-                            leg.delta = Some((d * 100.0).round() / 100.0);
+                        TickTypes::OptionComputation(opt) => {
+                            if let Some(und) = opt.underlying_price {
+                                if und > 0.0 && und.is_finite() {
+                                    underlying_hint = Some(und);
+                                }
+                            }
+                            if let Some(opx) = opt.option_price {
+                                if opx > 0.0 && opx.is_finite() {
+                                    model_price_fallback = opx;
+                                    changed = true;
+                                }
+                            }
+                            if let Some(iv) = opt.implied_volatility {
+                                if iv > 0.0 && iv < 50.0 {
+                                    leg.iv = Some((iv * 1000.0).round() / 10.0);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(d) = opt.delta {
+                                if d.is_finite() && d.abs() <= 1.0 {
+                                    leg.delta = Some((d * 100.0).round() / 100.0);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(g) = opt.gamma {
+                                if g.is_finite() && g.abs() < 10.0 {
+                                    leg.gamma = Some((g * 1000.0).round() / 1000.0);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(th) = opt.theta {
+                                if th.is_finite() && th.abs() < 100.0 {
+                                    leg.theta = Some((th * 100.0).round() / 100.0);
+                                    changed = true;
+                                }
+                            }
+                            if let Some(v) = opt.vega {
+                                if v.is_finite() && v.abs() < 100.0 {
+                                    leg.vega = Some((v * 100.0).round() / 100.0);
+                                    changed = true;
+                                }
+                            }
                         }
+                        _ => {}
                     }
-                    if let Some(g) = opt.gamma {
-                        if g.is_finite() && g.abs() < 10.0 {
-                            leg.gamma = Some((g * 1000.0).round() / 1000.0);
+
+                    if init_tx_opt.is_some()
+                        && leg.bid > 0.0
+                        && leg.ask > 0.0
+                        && leg.iv.is_some()
+                        && leg.delta.is_some()
+                    {
+                        finalize_last(
+                            &mut leg,
+                            close_fallback,
+                            model_price_fallback,
+                            underlying_hint,
+                        );
+                        if let Some(tx) = init_tx_opt.take() {
+                            let _ = tx.send((leg.clone(), underlying_hint, notice_warn.clone()));
                         }
+                        last_emit = tokio::time::Instant::now();
+                    } else if init_tx_opt.is_none()
+                        && changed
+                        && last_emit.elapsed() >= Duration::from_millis(120)
+                    {
+                        let mut live_leg = leg.clone();
+                        finalize_last(
+                            &mut live_leg,
+                            close_fallback,
+                            model_price_fallback,
+                            underlying_hint,
+                        );
+                        events.emit_option_leg(&live_leg);
+                        last_emit = tokio::time::Instant::now();
                     }
-                    if let Some(th) = opt.theta {
-                        if th.is_finite() && th.abs() < 100.0 {
-                            leg.theta = Some((th * 100.0).round() / 100.0);
-                        }
-                    }
-                    if let Some(v) = opt.vega {
-                        if v.is_finite() && v.abs() < 100.0 {
-                            leg.vega = Some((v * 100.0).round() / 100.0);
+                }
+                Ok(SubscriptionItem::Notice(n)) => {
+                    if n.code == 354 || n.code == 10089 || n.code == 200 {
+                        notice_warn = Some(format!("[{}] {}", n.code, n.message));
+                        if n.code == 200 {
+                            break;
                         }
                     }
                 }
                 _ => {}
             }
-
-            if leg.bid > 0.0 && leg.ask > 0.0 && leg.last > 0.0 && leg.volume > 0 {
-                // Got full real quote bundle; give a tiny window for Greeks then return
-                break;
-            }
         }
-    }
 
-    if leg.last <= 0.0 {
-        if leg.bid > 0.0 && leg.ask > 0.0 {
-            leg.last = ((leg.bid + leg.ask) / 2.0 * 100.0).round() / 100.0;
-        } else if close_fallback > 0.0 {
-            leg.last = close_fallback;
+        if let Some(tx) = init_tx_opt.take() {
+            finalize_last(&mut leg, close_fallback, model_price_fallback, underlying_hint);
+            let _ = tx.send((leg, underlying_hint, notice_warn));
         }
-    }
-
-    leg
+    })
 }
 
 fn map_timeframe(tf: Timeframe) -> (BarSize, ibapi::market_data::historical::Duration) {
@@ -2426,7 +3894,7 @@ fn map_ib_bar(bar: &IbHistBar) -> Bar {
     }
 }
 
-fn map_ib_order_data(data: &ibapi::orders::OrderData) -> OpenOrder {
+fn map_ib_order_data(data: &ibapi::orders::OrderData, min_tick: f64) -> OpenOrder {
     let side = match data.order.action {
         Action::Buy => OrderSide::Buy,
         _ => OrderSide::Sell,
@@ -2434,13 +3902,15 @@ fn map_ib_order_data(data: &ibapi::orders::OrderData) -> OpenOrder {
     let order_type = match data.order.order_type {
         Some(IbOrderType::Market) => OrderType::Mkt,
         Some(IbOrderType::Stop) => OrderType::Stp,
+        Some(IbOrderType::TrailingStop) => OrderType::Trail,
         _ => OrderType::Lmt,
     };
     let tif = match data.order.tif {
         TimeInForce::GoodTillCanceled => TimeInForceKind::Gtc,
         _ => TimeInForceKind::Day,
     };
-    let is_option = matches!(data.contract.security_type, Some(SecurityType::Option));
+    let is_option = is_option_sec_type(&data.contract.security_type);
+    let is_fut = matches!(data.contract.security_type, Some(SecurityType::Future));
     let sym = data.contract.symbol.to_string().to_uppercase();
     let contract_label = if is_option {
         let exp = data
@@ -2456,12 +3926,20 @@ fn map_ib_order_data(data: &ibapi::orders::OrderData) -> OpenOrder {
         } else {
             sym.clone()
         }
+    } else if is_fut && !data.contract.local_symbol.is_empty() {
+        format!("{} ({})", sym, data.contract.local_symbol)
     } else {
         sym.clone()
     };
     let status = data.order_state.status.to_string();
+    let (trailing_amount, stop_price) = if order_type == OrderType::Trail {
+        (data.order.aux_price, data.order.trail_stop_price)
+    } else {
+        (None, data.order.aux_price)
+    };
     OpenOrder {
         order_id: data.order.order_id,
+        parent_id: data.order.parent_id,
         symbol: sym,
         contract_label,
         is_option,
@@ -2471,8 +3949,12 @@ fn map_ib_order_data(data: &ibapi::orders::OrderData) -> OpenOrder {
         filled: 0.0,
         remaining: data.order.total_quantity,
         limit_price: data.order.limit_price,
-        stop_price: data.order.aux_price,
+        stop_price,
         avg_fill_price: None,
+        trailing_amount,
+        trailing_percent: data.order.trailing_percent,
+        min_tick,
+        oca_group: data.order.oca_group.clone(),
         tif,
         outside_rth: data.order.outside_rth,
         status: if status.is_empty() {
@@ -2489,6 +3971,7 @@ async fn apply_ib_tick(
     symbol: &str,
     sec_type: &str,
     multiplier: f64,
+    min_tick: f64,
     tick: TickTypes,
 ) -> Option<Quote> {
     let now_ms = Utc::now().timestamp_millis();
@@ -2510,6 +3993,7 @@ async fn apply_ib_tick(
         implied_vol: None,
         sec_type: sec_type.to_string(),
         multiplier,
+        min_tick,
         session: if sec_type == "FUT" {
             "FUT".to_string()
         } else if sec_type == "IND" {
@@ -2521,6 +4005,9 @@ async fn apply_ib_tick(
     });
     entry.sec_type = sec_type.to_string();
     entry.multiplier = multiplier;
+    if min_tick > 0.0 && min_tick.is_finite() {
+        entry.min_tick = min_tick;
+    }
 
     let mut changed = false;
     match tick {

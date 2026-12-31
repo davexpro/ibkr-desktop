@@ -9,9 +9,12 @@ import type {
   BarEvent,
   BrokerConfig,
   BrokerStatus,
+  GatewayProfile,
   MacroTicker,
+  ModifyOrderRequest,
   OpenOrder,
   OptionChainSnapshot,
+  OptionLegQuote,
   OrderRequest,
   Position,
   Quote,
@@ -26,6 +29,7 @@ export const TAURI_EVENTS = {
   MARKET_QUOTE: "market:quote",
   MARKET_BAR: "market:bar",
   MARKET_MACRO: "market:macro",
+  MARKET_OPTION_LEG: "market:option_leg",
   ACCOUNT_UPDATE: "account:update",
   POSITION_UPDATE: "position:update",
   ORDER_UPDATE: "order:update",
@@ -104,6 +108,18 @@ export const brokerApi = {
   getBrokerConfig(): Promise<BrokerConfig> {
     return invoke<BrokerConfig>("get_broker_config");
   },
+  saveBrokerConfig(config: BrokerConfig): Promise<BrokerConfig> {
+    return invoke<BrokerConfig>("save_broker_config", { config });
+  },
+  getGatewayProfiles(): Promise<GatewayProfile[]> {
+    return invoke<GatewayProfile[]>("get_gateway_profiles");
+  },
+  saveGatewayProfile(profile: GatewayProfile): Promise<GatewayProfile[]> {
+    return invoke<GatewayProfile[]>("save_gateway_profile", { profile });
+  },
+  deleteGatewayProfile(id: string): Promise<GatewayProfile[]> {
+    return invoke<GatewayProfile[]>("delete_gateway_profile", { id });
+  },
   getAppPreferences(): Promise<AppPreferences> {
     return invoke<AppPreferences>("get_app_preferences");
   },
@@ -140,11 +156,17 @@ export const brokerApi = {
       expiry: expiry ?? null,
     });
   },
+  unsubscribeOptionChain(): Promise<void> {
+    return invoke<void>("unsubscribe_option_chain");
+  },
   getMacroTickers(): Promise<MacroTicker[]> {
     return invoke<MacroTicker[]>("get_macro_tickers");
   },
   placeOrder(req: OrderRequest): Promise<OpenOrder> {
     return invoke<OpenOrder>("place_order", { req });
+  },
+  modifyOrder(req: ModifyOrderRequest): Promise<OpenOrder> {
+    return invoke<OpenOrder>("modify_order", { req });
   },
   cancelOrder(orderId: number): Promise<void> {
     return invoke<void>("cancel_order", { orderId });
@@ -159,6 +181,7 @@ export interface StreamHandlers {
   onQuote: (quote: Quote) => void;
   onBar: (bar: BarEvent) => void;
   onMacro: (tickers: MacroTicker[]) => void;
+  onOptionLeg?: (leg: OptionLegQuote) => void;
   onAccount: (account: AccountSummary) => void;
   onPositions: (positions: Position[]) => void;
   onOrder: (order: OpenOrder) => void;
@@ -180,6 +203,7 @@ export async function attachTauriEventListeners(handlers: StreamHandlers): Promi
     listen<Quote>(TAURI_EVENTS.MARKET_QUOTE, (e) => handlers.onQuote(e.payload)),
     listen<BarEvent>(TAURI_EVENTS.MARKET_BAR, (e) => handlers.onBar(e.payload)),
     listen<MacroTicker[]>(TAURI_EVENTS.MARKET_MACRO, (e) => handlers.onMacro(e.payload)),
+    listen<OptionLegQuote>(TAURI_EVENTS.MARKET_OPTION_LEG, (e) => handlers.onOptionLeg?.(e.payload)),
     listen<AccountSummary>(TAURI_EVENTS.ACCOUNT_UPDATE, (e) => handlers.onAccount(e.payload)),
     listen<Position[]>(TAURI_EVENTS.POSITION_UPDATE, (e) => handlers.onPositions(e.payload)),
     listen<OpenOrder>(TAURI_EVENTS.ORDER_UPDATE, (e) => handlers.onOrder(e.payload)),

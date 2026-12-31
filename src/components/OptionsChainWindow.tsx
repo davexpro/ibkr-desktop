@@ -1,13 +1,25 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, Minus, Plus, RefreshCw, Square, Table2, X } from "lucide-react";
+import {
+  AlertTriangle,
+  Lock,
+  Minus,
+  Plus,
+  RefreshCw,
+  ShieldAlert,
+  Square,
+  Table2,
+  Unlock,
+  X,
+} from "lucide-react";
 import {
   formatCurrency,
   formatPrice,
   formatQty,
   formatSignedCurrency,
   formatSignedPct,
+  snapToTick,
 } from "../lib/format";
-import { getDict } from "../lib/i18n";
+import { DEFAULT_INDEX_OPTION_CLASS, getDict, inferAssetSecType } from "../lib/i18n";
 import { isMacOS, windowControls } from "../lib/tauri";
 import { useTradingStore } from "../store/useTradingStore";
 import type { OrderSide, OrderType, TimeInForceKind } from "../types/trading";
@@ -24,7 +36,6 @@ interface OptionsChainWindowProps {
 export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialSymbol }) => {
   const bootstrap = useTradingStore((s) => s.bootstrap);
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
-  const watchlist = useTradingStore((s) => s.watchlist);
   const quote = useTradingStore((s) => s.quotes[s.activeSymbol]);
   const optionChain = useTradingStore((s) => s.optionChain);
   const optionChainLoading = useTradingStore((s) => s.optionChainLoading);
@@ -35,10 +46,11 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
   const defaultTif = useTradingStore((s) => s.defaultTif);
   const confirmBeforeOrder = useTradingStore((s) => s.confirmBeforeOrder);
   const maxOrderNotional = useTradingStore((s) => s.maxOrderNotional);
+  const readOnlyMode = useTradingStore((s) => s.readOnlyMode);
 
-  const setActiveSymbol = useTradingStore((s) => s.setActiveSymbol);
   const loadOptionChain = useTradingStore((s) => s.loadOptionChain);
   const placeOrder = useTradingStore((s) => s.placeOrder);
+  const toggleReadOnlyMode = useTradingStore((s) => s.toggleReadOnlyMode);
 
   const t = getDict(language);
   const mac = isMacOS();
@@ -140,9 +152,15 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
           ? parsedPrice
           : 0;
 
+  const optMultiplier = Math.max(
+    1,
+    selectedOption?.multiplier ?? optionChain?.multiplier ?? 100
+  );
+  const isFop = Boolean(selectedOption?.isFuturesOption ?? optionChain?.isFuturesOption);
+
   const estimatedPremium =
     Number.isFinite(parsedQty) && parsedQty > 0 && effectivePrice > 0
-      ? parsedQty * effectivePrice * 100
+      ? parsedQty * effectivePrice * optMultiplier
       : 0;
 
   const breakeven =
@@ -153,16 +171,18 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
       : null;
 
   const exceedsRiskCap = estimatedPremium > maxOrderNotional;
+  const optMinTick = effectivePrice >= 3 ? 0.05 : 0.01;
 
-  const stepPrice = (delta: number) => {
+  const stepPrice = (steps: number) => {
     setAwaitingConfirm(false);
+    const delta = steps * optMinTick;
     if (orderType === "STP") {
       const base = Number.isFinite(parsedStop) ? parsedStop : last;
-      setStopInput(Math.max(0.01, base + delta).toFixed(2));
+      setStopInput(snapToTick(Math.max(optMinTick, base + delta), optMinTick).toFixed(2));
     } else {
       const base = Number.isFinite(parsedPrice) ? parsedPrice : last;
       setOrderType("LMT");
-      setPriceInput(Math.max(0.01, base + delta).toFixed(2));
+      setPriceInput(snapToTick(Math.max(optMinTick, base + delta), optMinTick).toFixed(2));
     }
   };
 
@@ -173,11 +193,13 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
     if (target === "ask" && ask > 0) val = ask;
     if (target === "mid" && bid > 0 && ask > 0) val = (bid + ask) / 2;
     if (val <= 0) return;
+    const tick = val >= 3 ? 0.05 : 0.01;
+    const snapped = snapToTick(val, tick).toFixed(2);
     if (orderType === "STP") {
-      setStopInput(val.toFixed(2));
+      setStopInput(snapped);
     } else {
       setOrderType("LMT");
-      setPriceInput(val.toFixed(2));
+      setPriceInput(snapped);
     }
   };
 
@@ -190,13 +212,13 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
     }
     const px = Math.max(effectivePrice, last, 0.25);
     const budget = Math.min(account.cash || account.netLiq * 0.25, account.buyingPower * 0.25);
-    const maxContracts = Math.max(1, Math.floor(budget / (px * 100)));
+    const maxContracts = Math.max(1, Math.floor(budget / (px * optMultiplier)));
     const target = Math.max(1, Math.min(200, Math.floor((maxContracts * pct) / 100)));
     setQtyInput(String(target));
   };
 
   const executeOrder = async () => {
-    if (!selectedOption || submitting || !connected) return;
+    if (!selectedOption || submitting || !connected || readOnlyMode) return;
     if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
     if (orderType === "LMT" && (!Number.isFinite(parsedPrice) || parsedPrice <= 0)) return;
     if (orderType === "STP" && (!Number.isFinite(parsedStop) || parsedStop <= 0)) return;
@@ -209,10 +231,11 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
         side,
         orderType,
         quantity: parsedQty,
-        limitPrice: orderType === "LMT" ? parsedPrice : null,
-        stopPrice: orderType === "STP" ? parsedStop : null,
+        limitPrice: orderType === "LMT" ? snapToTick(parsedPrice, optMinTick) : null,
+        stopPrice: orderType === "STP" ? snapToTick(parsedStop, optMinTick) : null,
         tif,
         outsideRth: false,
+        estimatedPrice: effectivePrice > 0 ? effectivePrice : null,
         optionContract: {
           expiry: selectedOption.expiry,
           expiryLabel:
@@ -221,7 +244,10 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
               : selectedOption.expiryLabelEn.split(" ")[0],
           strike: selectedOption.strike,
           right: selectedOption.right,
-          multiplier: 100,
+          multiplier: optMultiplier,
+          tradingClass: selectedOption.tradingClass || "",
+          exchange: selectedOption.exchange || "",
+          isFuturesOption: Boolean(selectedOption.isFuturesOption),
         },
       });
     } finally {
@@ -231,7 +257,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedOption || submitting || !connected) return;
+    if (!selectedOption || submitting || !connected || readOnlyMode) return;
     if (confirmBeforeOrder && !awaitingConfirm) {
       setAwaitingConfirm(true);
       return;
@@ -248,7 +274,18 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
         ? "text-[var(--color-down)]"
         : "text-[var(--text-primary)]";
 
-  const quickUnderlyings = watchlist.slice(0, 8);
+  const secType = inferAssetSecType(activeSymbol, optionChain?.secType || quote?.secType);
+  const activeTradingClass =
+    selectedOption?.tradingClass ||
+    optionChain?.tradingClass ||
+    DEFAULT_INDEX_OPTION_CLASS[activeSymbol] ||
+    "";
+  const optionClassBadge =
+    secType === "IND"
+      ? `${t.indexOptionTag}${activeTradingClass ? ` · ${activeTradingClass}` : ""}`
+      : secType === "FUT"
+        ? `${t.futuresOptionTag}${activeTradingClass ? ` · ${activeTradingClass}` : ""}`
+        : t.equityOptionTag;
 
   return (
     <div
@@ -308,10 +345,13 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
 
           <div className="h-5 w-px bg-[var(--border-hairline)] shrink-0" />
 
-          {/* Active Underlying Spot + IV/HV/PCR */}
-          <div className="flex items-baseline gap-2 shrink-0">
+          {/* Active Underlying Spot + Asset Class Badge + IV/HV/PCR */}
+          <div className="flex items-center gap-2 shrink-0">
             <span className="font-num text-[15px] font-bold text-[var(--text-primary)]">
               {activeSymbol}
+            </span>
+            <span className="px-2 py-0.5 text-[11px] font-semibold bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/30 rounded-[4px] whitespace-nowrap">
+              {optionClassBadge}
             </span>
             <span className={`font-num text-[14px] font-bold ${spotColor}`}>
               {formatPrice(quote?.last ?? optionChain?.underlyingPrice)}
@@ -324,7 +364,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
           </div>
 
           {optionChain && (
-            <div className="hidden xl:flex items-center gap-3 font-num text-[11px] text-[var(--text-secondary)] shrink-0">
+            <div className="hidden lg:flex items-center gap-3 font-num text-[11px] text-[var(--text-secondary)] shrink-0">
               <span>
                 IV{" "}
                 <strong className="text-[var(--color-gold)]">
@@ -345,30 +385,32 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
               </span>
             </div>
           )}
-
-          {/* Quick Underlying Switcher (local to Options window, does not hijack main chart) */}
-          <div className="hidden lg:flex items-center gap-1 ml-1 overflow-x-auto">
-            {quickUnderlyings.map((sym) => (
-              <button
-                key={sym}
-                type="button"
-                onClick={() => setActiveSymbol(sym, false)}
-                className={`px-2.5 h-7 font-num text-[11px] font-semibold rounded-[5px] border cursor-pointer transition-colors ${
-                  sym === activeSymbol
-                    ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border-[var(--color-gold)]"
-                    : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-hairline)] hover:text-[var(--text-primary)]"
-                }`}
-              >
-                {sym}
-              </button>
-            ))}
-          </div>
         </div>
 
         <div data-tauri-drag-region className="flex-1 h-full min-w-3" />
 
         <div className="flex items-center shrink-0">
           <div className="flex items-center gap-2 pr-4">
+            {connected && account.isLive && (
+              <span className="flex items-center gap-1 px-2 h-8 rounded-[5px] bg-[var(--color-down)] text-white text-[11px] font-bold whitespace-nowrap">
+                <ShieldAlert className="h-3.5 w-3.5" />
+                {t.liveAccountBadge}
+              </span>
+            )}
+            <button
+              type="button"
+              aria-pressed={readOnlyMode}
+              onClick={() => void toggleReadOnlyMode()}
+              title={readOnlyMode ? t.readOnlyUnlockBtn : t.readOnlyLockBtn}
+              className={`flex h-8 items-center gap-1.5 px-2.5 border text-[11px] font-semibold rounded-[5px] cursor-pointer transition-colors ${
+                readOnlyMode
+                  ? "border-[var(--color-gold)] bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
+                  : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+              }`}
+            >
+              {readOnlyMode ? <Lock className="h-3.5 w-3.5" /> : <Unlock className="h-3.5 w-3.5" />}
+              <span>{readOnlyMode ? t.readOnlyLocked : t.readOnlyUnlocked}</span>
+            </button>
             <button
               type="button"
               onClick={() => void loadOptionChain(activeSymbol, optionChain?.selectedExpiry ?? null)}
@@ -434,7 +476,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
               {t.optionTicketHeader}
             </span>
             <span className="font-num text-[11px] text-[var(--text-muted)]">
-              {t.multiplierLabel}
+              {t.multiplierValue(optMultiplier)}
             </span>
           </div>
 
@@ -444,7 +486,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
               <div className="shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)]/70 px-4 py-3.5">
                 <div className="flex items-center justify-between gap-2">
                   <span className="font-num text-[14px] font-bold text-[var(--text-primary)] truncate">
-                    {selectedOption.symbol}{" "}
+                    {selectedOption.tradingClass || selectedOption.symbol}{" "}
                     {language === "zh"
                       ? selectedOption.expiryLabelZh.split(" ")[0]
                       : selectedOption.expiryLabelEn.split(" ")[0]}{" "}
@@ -629,7 +671,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                         <div className="flex items-center">
                           <button
                             type="button"
-                            onClick={() => stepPrice(-0.05)}
+                            onClick={() => stepPrice(-1)}
                             aria-label="Decrease option price"
                             className="flex h-9 w-9 shrink-0 items-center justify-center border border-r-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-l-[6px]"
                           >
@@ -638,8 +680,8 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                           <input
                             id="opt-win-price"
                             type="number"
-                            step="0.01"
-                            min="0.01"
+                            step={String(optMinTick)}
+                            min={String(optMinTick)}
                             value={orderType === "STP" ? stopInput : priceInput}
                             onChange={(e) => {
                               setAwaitingConfirm(false);
@@ -651,7 +693,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                           />
                           <button
                             type="button"
-                            onClick={() => stepPrice(0.05)}
+                            onClick={() => stepPrice(1)}
                             aria-label="Increase option price"
                             className="flex h-9 w-9 shrink-0 items-center justify-center border border-l-0 border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-r-[6px]"
                           >
@@ -697,7 +739,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                         {t.contractsLabel}
                       </label>
                       <span className="font-num text-[var(--text-secondary)]">
-                        {t.contractUnitNote}
+                        {t.contractUnitNoteDynamic(optMultiplier, isFop)}
                       </span>
                     </div>
 
@@ -787,6 +829,13 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                     </span>
                   </div>
 
+                  {readOnlyMode && (
+                    <div className="flex items-center gap-1.5 rounded-[5px] border border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] px-2.5 py-1.5 text-[10px] text-[var(--color-gold)]">
+                      <Lock className="h-3.5 w-3.5 shrink-0" />
+                      <span>{t.readOnlyGuardMsg}</span>
+                    </div>
+                  )}
+
                   {exceedsRiskCap && (
                     <div className="flex items-center gap-1.5 rounded-[5px] border border-[var(--color-down)]/40 bg-[var(--color-down-soft)] px-2.5 py-1.5 text-[10px] text-[var(--color-down)]">
                       <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
@@ -809,9 +858,9 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                         </button>
                         <button
                           type="button"
-                          disabled={submitting}
+                          disabled={submitting || readOnlyMode}
                           onClick={() => void executeOrder()}
-                          className={`h-8 text-[11px] font-bold rounded-[5px] cursor-pointer ${
+                          className={`h-8 text-[11px] font-bold rounded-[5px] cursor-pointer disabled:opacity-50 ${
                             isBuy
                               ? "bg-[var(--color-up)] text-[#04140e]"
                               : "bg-[var(--color-down)] text-white"
@@ -827,6 +876,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                       disabled={
                         submitting ||
                         !connected ||
+                        readOnlyMode ||
                         !Number.isFinite(parsedQty) ||
                         parsedQty <= 0 ||
                         exceedsRiskCap
@@ -841,7 +891,7 @@ export const OptionsChainWindow: React.FC<OptionsChainWindowProps> = ({ initialS
                         ? t.submitting
                         : `${isBuy ? t.buyToOpen : t.sellToClose} ${
                             Number.isFinite(parsedQty) ? formatQty(parsedQty) : "0"
-                          } ${t.contractUnit} ${selectedOption.symbol} ${selectedOption.strike.toFixed(0)}${selectedOption.right}`}
+                          } ${t.contractUnit} ${selectedOption.tradingClass || selectedOption.symbol} ${selectedOption.strike.toFixed(0)}${selectedOption.right}`}
                     </button>
                   )}
                 </div>

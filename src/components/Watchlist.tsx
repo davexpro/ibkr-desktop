@@ -1,7 +1,7 @@
 import React, { useEffect, useRef, useState } from "react";
 import { ChevronsLeft, ChevronsRight, Loader2, Plus, Search, X } from "lucide-react";
-import { formatPrice, formatSignedPct } from "../lib/format";
-import { getCompanySubtitle, getDict } from "../lib/i18n";
+import { formatPrice, formatSignedPct, formatTickPrice } from "../lib/format";
+import { getCompanySubtitle, getDict, inferAssetSecType } from "../lib/i18n";
 import { isMacOS } from "../lib/tauri";
 import { useTradingStore } from "../store/useTradingStore";
 import type { SymbolSearchItem } from "../types/trading";
@@ -318,6 +318,26 @@ export const Watchlist: React.FC = () => {
               ? "bg-[var(--color-down-soft)] text-[var(--color-down)]"
               : "bg-[var(--bg-elevated)] text-[var(--text-secondary)]";
 
+          const rowSecType = inferAssetSecType(
+            sym,
+            q?.secType || positions.find((p) => !p.isOption && p.symbol === sym)?.secType
+          );
+          const assetPill =
+            rowSecType === "IND"
+              ? {
+                  label: t.indexBadgeShort,
+                  cls: "bg-sky-500/15 text-sky-400 border border-sky-500/35",
+                }
+              : rowSecType === "FUT"
+                ? {
+                    label: t.futureBadgeShort,
+                    cls: "bg-[var(--color-up-soft)] text-[var(--color-up)] border border-[var(--color-up)]/35",
+                  }
+                : {
+                    label: t.optionBadge,
+                    cls: "bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/30",
+                  };
+
           return (
             <div
               key={sym}
@@ -333,8 +353,10 @@ export const Watchlist: React.FC = () => {
                   <span className="font-num text-[13px] font-bold text-[var(--text-primary)] truncate">
                     {sym}
                   </span>
-                  <span className="px-1 py-0.25 text-[10px] leading-tight font-semibold bg-[var(--color-gold-soft)] text-[var(--color-gold)] border border-[var(--color-gold)]/30 rounded-xs shrink-0">
-                    {t.optionBadge}
+                  <span
+                    className={`px-1 py-0.25 text-[10px] leading-tight font-semibold rounded-xs shrink-0 ${assetPill.cls}`}
+                  >
+                    {assetPill.label}
                   </span>
                   {isHeld && (
                     <span
@@ -344,12 +366,12 @@ export const Watchlist: React.FC = () => {
                   )}
                 </div>
                 <div className="text-[11px] text-[var(--text-muted)] truncate mt-0.5">
-                  {getCompanySubtitle(sym, language)}
+                  {getCompanySubtitle(sym, language, rowSecType)}
                 </div>
               </div>
 
               <div className="font-num text-[13px] font-semibold text-right text-[var(--text-primary)]">
-                {formatPrice(q?.last)}
+                {formatTickPrice(q?.last, q?.minTick)}
               </div>
 
               <div className="flex justify-end">
@@ -387,7 +409,13 @@ export const Watchlist: React.FC = () => {
         <span className="text-[var(--text-muted)]">
           {t.watchlistSummary(watchlist.length, heldSet.size)}
         </span>
-        <span className="font-medium text-[var(--color-up)]">{t.sessionRth}</span>
+        <span className="font-medium text-[var(--color-up)]">
+          {inferAssetSecType(activeSymbol, quotes[activeSymbol]?.secType) === "FUT"
+            ? t.sessionGlobex
+            : inferAssetSecType(activeSymbol, quotes[activeSymbol]?.secType) === "IND"
+              ? t.sessionIndex
+              : t.sessionRth}
+        </span>
       </div>
     </aside>
   );
