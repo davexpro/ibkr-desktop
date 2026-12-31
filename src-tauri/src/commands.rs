@@ -4,8 +4,8 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::models::{
     AccountSnapshot, AccountSummary, AppPreferences, Bar, BrokerConfig, BrokerMode, BrokerStatus,
-    LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder, OptionChainSnapshot, OrderRequest,
-    StorageInfo, SymbolSearchItem, Timeframe,
+    GatewayProfile, LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder, OptionChainSnapshot,
+    OrderRequest, StorageInfo, SymbolSearchItem, Timeframe,
 };
 use crate::state::AppState;
 
@@ -45,6 +45,89 @@ pub async fn get_broker_status(state: State<'_, Arc<AppState>>) -> Result<Broker
 #[tauri::command]
 pub async fn get_broker_config(state: State<'_, Arc<AppState>>) -> Result<BrokerConfig, String> {
     Ok(state.get_ibkr_config())
+}
+
+#[tauri::command]
+pub async fn save_broker_config(
+    config: BrokerConfig,
+    state: State<'_, Arc<AppState>>,
+) -> Result<BrokerConfig, String> {
+    let clean_host = config.host.trim().to_string();
+    if clean_host.is_empty() {
+        return Err("主机地址 Host 不能为空".to_string());
+    }
+    if config.port == 0 {
+        return Err("端口 Port 必须在 1–65535 之间".to_string());
+    }
+    if config.client_id < 0 {
+        return Err("客户端 ID 不能小于 0".to_string());
+    }
+    let clean = BrokerConfig {
+        host: clean_host,
+        port: config.port,
+        client_id: config.client_id,
+    };
+    state.set_ibkr_config(&clean)?;
+    state.events.emit_config(&clean);
+    state.events.emit_log(
+        LogLevel::Info,
+        "SQLite",
+        format!(
+            "已保存 IBKR 网关配置至 SQLite：{}:{} (Client ID: {})",
+            clean.host, clean.port, clean.client_id
+        ),
+    );
+    Ok(clean)
+}
+
+#[tauri::command]
+pub async fn get_gateway_profiles(
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<GatewayProfile>, String> {
+    state.db.get_gateway_profiles()
+}
+
+#[tauri::command]
+pub async fn save_gateway_profile(
+    profile: GatewayProfile,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<GatewayProfile>, String> {
+    let clean_host = profile.host.trim().to_string();
+    let clean_name = profile.name.trim().to_string();
+    if clean_name.is_empty() {
+        return Err("预设名称不能为空".to_string());
+    }
+    if clean_host.is_empty() {
+        return Err("主机地址 Host 不能为空".to_string());
+    }
+    if profile.port == 0 {
+        return Err("端口 Port 必须在 1–65535 之间".to_string());
+    }
+    if profile.client_id < 0 {
+        return Err("客户端 ID 不能小于 0".to_string());
+    }
+    let id = if profile.id.trim().is_empty() {
+        format!("gw-{}", chrono::Utc::now().timestamp_millis())
+    } else {
+        profile.id.trim().to_string()
+    };
+    let clean = GatewayProfile {
+        id,
+        name: clean_name,
+        host: clean_host,
+        port: profile.port,
+        client_id: profile.client_id,
+        is_live: profile.is_live,
+    };
+    state.db.save_gateway_profile(&clean)
+}
+
+#[tauri::command]
+pub async fn delete_gateway_profile(
+    id: String,
+    state: State<'_, Arc<AppState>>,
+) -> Result<Vec<GatewayProfile>, String> {
+    state.db.delete_gateway_profile(id.trim())
 }
 
 #[tauri::command]
@@ -238,6 +321,14 @@ pub async fn fetch_option_chain(
         return Err("未连接 IBKR 网关，无法拉取真实期权链数据".to_string());
     };
     broker.fetch_option_chain(&symbol, expiry).await
+}
+
+#[tauri::command]
+pub async fn unsubscribe_option_chain(state: State<'_, Arc<AppState>>) -> Result<(), String> {
+    if let Some(broker) = state.broker.read().await.clone() {
+        let _ = broker.unsubscribe_option_chain().await;
+    }
+    Ok(())
 }
 
 #[tauri::command]

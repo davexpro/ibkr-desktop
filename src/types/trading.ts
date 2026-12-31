@@ -13,6 +13,15 @@ export interface BrokerConfig {
   clientId: number;
 }
 
+export interface GatewayProfile {
+  id: string;
+  name: string;
+  host: string;
+  port: number;
+  clientId: number;
+  isLive: boolean;
+}
+
 export interface AppPreferences {
   language: Language;
   themeMode: ThemeMode;
@@ -147,6 +156,9 @@ export interface OptionContractSpec {
   strike: number;
   right: OptionRightKind;
   multiplier: number;
+  tradingClass?: string;
+  exchange?: string;
+  isFuturesOption?: boolean;
 }
 
 export interface OrderRequest {
@@ -212,11 +224,16 @@ export interface OptionExpiryInfo {
   labelEn: string;
   dte: number;
   isMonthly: boolean;
+  tradingClass?: string;
 }
 
 export interface OptionLegQuote {
   contractKey: string;
   symbol: string;
+  tradingClass?: string;
+  exchange?: string;
+  isFuturesOption?: boolean;
+  multiplier?: number;
   expiry: string;
   expiryLabelZh: string;
   expiryLabelEn: string;
@@ -246,6 +263,10 @@ export interface OptionChainStrikeRow {
 
 export interface OptionChainSnapshot {
   symbol: string;
+  secType?: string;
+  tradingClass?: string;
+  multiplier?: number;
+  isFuturesOption?: boolean;
   underlyingPrice: number;
   iv: number | null;
   hv: number | null;

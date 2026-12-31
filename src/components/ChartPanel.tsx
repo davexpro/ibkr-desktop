@@ -11,6 +11,7 @@ import {
 } from "klinecharts";
 import {
   CandlestickChart,
+  Clock,
   Crosshair,
   GitCommitHorizontal,
   Minus,
@@ -22,13 +23,17 @@ import {
   TrendingUp,
 } from "lucide-react";
 import {
-  formatPrice,
   formatSignedCurrency,
   formatSignedPct,
   formatTickPrice,
   formatVolume,
 } from "../lib/format";
-import { getDict, TIMEFRAME_LABELS } from "../lib/i18n";
+import {
+  DEFAULT_INDEX_OPTION_CLASS,
+  getDict,
+  inferAssetSecType,
+  TIMEFRAME_LABELS,
+} from "../lib/i18n";
 import { isMacOS } from "../lib/tauri";
 import { subscribeLiveBarUpdates, useTradingStore } from "../store/useTradingStore";
 import type { ResolvedTheme, Timeframe } from "../types/trading";
@@ -41,6 +46,45 @@ const TIMEFRAMES: { id: Timeframe; period: Period }[] = [
   { id: "1h", period: { type: "hour", span: 1 } },
   { id: "1d", period: { type: "day", span: 1 } },
 ];
+
+const TIMEFRAME_INTERVAL_MS: Record<Timeframe, number> = {
+  "1m": 60_000,
+  "5m": 300_000,
+  "15m": 900_000,
+  "1h": 3_600_000,
+  "1d": 86_400_000,
+};
+
+function computeBarCountdown(
+  barTimestamp: number | undefined,
+  tf: Timeframe,
+  nowMs = Date.now()
+): string {
+  const intervalMs = TIMEFRAME_INTERVAL_MS[tf];
+  let elapsedMs: number;
+  if (
+    barTimestamp != null &&
+    Number.isFinite(barTimestamp) &&
+    barTimestamp > 0 &&
+    nowMs >= barTimestamp &&
+    nowMs < barTimestamp + intervalMs
+  ) {
+    elapsedMs = nowMs - barTimestamp;
+  } else {
+    elapsedMs = nowMs % intervalMs;
+  }
+
+  const totalSecs = Math.max(0, Math.floor((intervalMs - 1 - elapsedMs) / 1000));
+  const hours = Math.floor(totalSecs / 3600);
+  const mins = Math.floor((totalSecs % 3600) / 60);
+  const secs = totalSecs % 60;
+  const pad = (n: number) => String(n).padStart(2, "0");
+
+  if (tf === "1d") {
+    return `${pad(hours)}:${pad(mins)}:${pad(secs)}`;
+  }
+  return `${pad(mins)}:${pad(secs)}`;
+}
 
 type DrawToolId =
   | "cursor"
@@ -168,6 +212,23 @@ function buildChartStyles(theme: ResolvedTheme): DeepPartial<Styles> {
             paddingBottom: 2,
             borderRadius: 2,
           },
+          extendTexts: [
+            {
+              show: true,
+              position: "below_price",
+              updateInterval: 1000,
+              size: 10,
+              family: "ui-monospace, monospace",
+              weight: 600,
+              color: "#ffffff",
+              backgroundColor: null,
+              paddingLeft: 5,
+              paddingRight: 5,
+              paddingTop: 1,
+              paddingBottom: 2,
+              borderRadius: 2,
+            },
+          ],
         },
       },
       tooltip: {
@@ -299,6 +360,14 @@ export const ChartPanel: React.FC = () => {
     ensureTradingOverlayRegistered();
     const chart = init(el, {
       styles: buildChartStyles(useTradingStore.getState().resolvedTheme),
+      formatter: {
+        formatExtendText: ({ type, data, index }) => {
+          if (type === "last_price" && index === 0) {
+            return computeBarCountdown(data?.timestamp, timeframeRef.current);
+          }
+          return "";
+        },
+      },
     });
     if (!chart) return;
     chartRef.current = chart;
@@ -550,16 +619,34 @@ export const ChartPanel: React.FC = () => {
     { id: "priceChannelLine", icon: <GitCommitHorizontal className="h-3.5 w-3.5" />, label: "价格通道" },
   ];
 
-  const activeSecType =
-    quote?.secType ||
-    positions.find((p) => !p.isOption && p.symbol === activeSymbol)?.secType ||
-    "STK";
+  const activePos = positions.find((p) => !p.isOption && p.symbol === activeSymbol);
+  const activeSecType = inferAssetSecType(activeSymbol, quote?.secType || activePos?.secType);
+  const activeMinTick = quote?.minTick || activePos?.minTick || (activeSecType === "FUT" ? 0.25 : 0.01);
+  const activeMultiplier = quote?.multiplier || activePos?.multiplier || 1;
   const assetBadgeLabel =
     activeSecType === "FUT"
       ? t.usFuture
       : activeSecType === "IND"
         ? t.usIndex
         : t.usEquity;
+  const assetBadgeClass =
+    activeSecType === "IND"
+      ? "bg-sky-500/15 text-sky-400 border border-sky-500/35"
+      : activeSecType === "FUT"
+        ? "bg-[var(--color-up-soft)] text-[var(--color-up)] border border-[var(--color-up)]/35"
+        : "bg-[var(--color-gold-soft)] text-[var(--color-gold)]";
+  const optionBtnBadge =
+    activeSecType === "IND"
+      ? DEFAULT_INDEX_OPTION_CLASS[activeSymbol] || t.tQuoteBadge
+      : activeSecType === "FUT"
+        ? "FOP"
+        : t.tQuoteBadge;
+  const sessionText =
+    activeSecType === "FUT"
+      ? t.sessionGlobex
+      : activeSecType === "IND"
+        ? t.sessionIndex
+        : t.sessionRegular;
 
   return (
     <section className="flex flex-1 min-w-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
@@ -570,14 +657,19 @@ export const ChartPanel: React.FC = () => {
             <span className="font-num text-[15px] font-bold tracking-tight text-[var(--text-primary)]">
               {activeSymbol}
             </span>
-            <span className="px-2 py-0.5 text-[11px] font-medium bg-[var(--color-gold-soft)] text-[var(--color-gold)] rounded-[4px]">
+            <span className={`px-2 py-0.5 text-[11px] font-medium rounded-[4px] ${assetBadgeClass}`}>
               {assetBadgeLabel}
             </span>
+            {activeSecType === "FUT" && (
+              <span className="hidden xl:inline font-num px-1.5 py-0.5 text-[10px] font-semibold bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-secondary)] rounded-[4px]">
+                ×{activeMultiplier} · Tick {activeMinTick}
+              </span>
+            )}
           </div>
 
           <div className="flex items-baseline gap-2 shrink-0">
             <span className={`font-num text-[16px] font-bold ${priceColor}`}>
-              {formatPrice(quote?.last)}
+              {formatTickPrice(quote?.last, activeMinTick)}
             </span>
             <span className={`font-num text-[12px] font-medium ${priceColor}`}>
               {quote
@@ -590,9 +682,9 @@ export const ChartPanel: React.FC = () => {
           <div className="hidden lg:flex items-center gap-4 text-[11px] overflow-hidden">
             {centerView === "chart" ? (
               <>
-                <KpiPair label={t.prevClose} value={formatPrice(quote?.prevClose)} />
-                <KpiPair label={t.dayHigh} value={formatPrice(quote?.dayHigh)} />
-                <KpiPair label={t.dayLow} value={formatPrice(quote?.dayLow)} />
+                <KpiPair label={t.prevClose} value={formatTickPrice(quote?.prevClose, activeMinTick)} />
+                <KpiPair label={t.dayHigh} value={formatTickPrice(quote?.dayHigh, activeMinTick)} />
+                <KpiPair label={t.dayLow} value={formatTickPrice(quote?.dayLow, activeMinTick)} />
                 <KpiPair label={t.volume} value={formatVolume(quote?.volume)} />
               </>
             ) : (
@@ -614,14 +706,14 @@ export const ChartPanel: React.FC = () => {
             />
             <KpiPair
               label={t.sessionLabel}
-              value={t.sessionRegular}
+              value={sessionText}
               valueClass="text-[var(--color-up)]"
               className="hidden 2xl:flex"
             />
           </div>
         </div>
 
-        {/* Prominent View Switcher: K线图表 | 期权链 [T型] */}
+        {/* Prominent View Switcher: K线图表 | 期权链 [T型 / SPXW / FOP] */}
         <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] rounded-[6px] p-0.5 gap-0.5 shrink-0">
           <button
             type="button"
@@ -644,7 +736,7 @@ export const ChartPanel: React.FC = () => {
             <Table2 className="h-3.5 w-3.5" />
             <span>{t.viewOptions}</span>
             <span className="px-1.5 py-0.25 text-[10px] rounded-xs font-bold bg-[var(--color-gold-soft)] text-[var(--color-gold)]">
-              {t.tQuoteBadge}
+              {optionBtnBadge}
             </span>
           </button>
         </div>
@@ -708,6 +800,7 @@ export const ChartPanel: React.FC = () => {
               <span className="text-[#3b82f6] ml-2">MA(25)</span>{" "}
               <span className="text-[#a855f7] ml-2">MA(99)</span>
             </span>
+            <BarCountdownBadge timeframe={timeframe} title={t.barCountdownTip} />
             <button
               type="button"
               onClick={handleManualReload}
@@ -797,6 +890,30 @@ export const ChartPanel: React.FC = () => {
     </section>
   );
 };
+
+const BarCountdownBadge: React.FC<{ timeframe: Timeframe; title: string }> = React.memo(
+  ({ timeframe, title }) => {
+    const [text, setText] = useState(() => computeBarCountdown(undefined, timeframe));
+
+    useEffect(() => {
+      setText(computeBarCountdown(undefined, timeframe));
+      const id = window.setInterval(() => {
+        setText(computeBarCountdown(undefined, timeframe));
+      }, 1000);
+      return () => window.clearInterval(id);
+    }, [timeframe]);
+
+    return (
+      <div
+        title={title}
+        className="flex items-center gap-1.5 h-7 px-2.5 border border-[var(--border-hairline)] bg-[var(--bg-elevated)] rounded-[4px] font-num text-[11px] font-semibold text-[var(--color-gold)] select-none"
+      >
+        <Clock className="h-3 w-3 shrink-0 opacity-85" />
+        <span>{text}</span>
+      </div>
+    );
+  }
+);
 
 interface KpiPairProps {
   label: string;

@@ -6,6 +6,7 @@ import {
   Monitor,
   Moon,
   Palette,
+  Plus,
   RefreshCw,
   RotateCcw,
   Server,
@@ -13,6 +14,7 @@ import {
   ShieldCheck,
   Square,
   Sun,
+  Trash2,
   Unplug,
   X,
 } from "lucide-react";
@@ -25,13 +27,6 @@ import { ToastStack } from "./ToastStack";
 
 type SettingsTab = "gateway" | "market" | "risk" | "appearance" | "storage";
 
-const GATEWAY_PRESETS = [
-  { labelZh: "模拟盘服务器", labelEn: "Paper Gateway", host: "10.10.66.21", port: 4004 },
-  { labelZh: "本地 Docker Paper", labelEn: "Local Paper", host: "127.0.0.1", port: 4002 },
-  { labelZh: "本地 Docker Live", labelEn: "Local Live", host: "127.0.0.1", port: 4001 },
-  { labelZh: "TWS Paper", labelEn: "TWS Paper", host: "127.0.0.1", port: 7497 },
-];
-
 const QTY_PRESETS = [10, 50, 100, 500];
 const NOTIONAL_PRESETS = [25_000, 50_000, 100_000, 500_000, 1_000_000];
 
@@ -39,6 +34,7 @@ export const SettingsWindow: React.FC = () => {
   const bootstrap = useTradingStore((s) => s.bootstrap);
   const status = useTradingStore((s) => s.status);
   const ibkrConfig = useTradingStore((s) => s.ibkrConfig);
+  const gatewayProfiles = useTradingStore((s) => s.gatewayProfiles);
   const account = useTradingStore((s) => s.account);
   const connecting = useTradingStore((s) => s.connecting);
   const language = useTradingStore((s) => s.language);
@@ -59,6 +55,9 @@ export const SettingsWindow: React.FC = () => {
   const storageInfo = useTradingStore((s) => s.storageInfo);
 
   const connectBroker = useTradingStore((s) => s.connectBroker);
+  const saveBrokerConfig = useTradingStore((s) => s.saveBrokerConfig);
+  const saveGatewayProfile = useTradingStore((s) => s.saveGatewayProfile);
+  const deleteGatewayProfile = useTradingStore((s) => s.deleteGatewayProfile);
   const disconnectBroker = useTradingStore((s) => s.disconnectBroker);
   const setLanguage = useTradingStore((s) => s.setLanguage);
   const setThemeMode = useTradingStore((s) => s.setThemeMode);
@@ -85,6 +84,9 @@ export const SettingsWindow: React.FC = () => {
   const [draftMacroBar, setDraftMacroBar] = useState(showMacroBar);
   const [draftReadOnly, setDraftReadOnly] = useState(readOnlyMode);
   const [saving, setSaving] = useState(false);
+  const [addingPreset, setAddingPreset] = useState(false);
+  const [presetName, setPresetName] = useState("");
+  const [presetIsLive, setPresetIsLive] = useState(false);
 
   // Bootstrap store for this child window
   useEffect(() => {
@@ -158,7 +160,19 @@ export const SettingsWindow: React.FC = () => {
     readOnlyMode,
   ]);
 
-  const commitPreferences = async (showToast = true) => {
+  const buildBrokerConfig = () => {
+    const rawPort = Number.parseInt(port, 10);
+    const parsedPort = Number.isFinite(rawPort) && rawPort >= 1 && rawPort <= 65535 ? rawPort : 4004;
+    const rawClientId = Number.parseInt(clientId, 10);
+    const parsedClientId = Number.isFinite(rawClientId) && rawClientId >= 0 ? rawClientId : 101;
+    return {
+      host: host.trim() || "127.0.0.1",
+      port: parsedPort,
+      clientId: parsedClientId,
+    };
+  };
+
+  const commitPreferences = async (showToast = true, includeBrokerConfig = true) => {
     const parsedQty = Math.max(1, Math.round(Number.parseFloat(draftQty) || 100));
     const parsedMaxNotional = Math.max(
       1000,
@@ -166,6 +180,10 @@ export const SettingsWindow: React.FC = () => {
     );
     setSaving(true);
     try {
+      if (includeBrokerConfig) {
+        const ok = await saveBrokerConfig(buildBrokerConfig());
+        if (!ok) return;
+      }
       await updatePreferences({
         defaultOrderQty: parsedQty,
         defaultTif: draftTif,
@@ -186,14 +204,45 @@ export const SettingsWindow: React.FC = () => {
 
   const handleSaveAndConnect = async (e: React.FormEvent) => {
     e.preventDefault();
-    await commitPreferences(false);
-    const parsedPort = Number.parseInt(port, 10) || 4004;
-    const parsedClientId = Number.parseInt(clientId, 10) || 101;
-    await connectBroker({
-      host: host.trim() || "127.0.0.1",
-      port: parsedPort,
-      clientId: parsedClientId,
+    const cfg = buildBrokerConfig();
+    await commitPreferences(false, true);
+    await connectBroker(cfg);
+  };
+
+  const handleOpenAddPreset = () => {
+    const cfg = buildBrokerConfig();
+    const guessedLive = cfg.port === 4001 || cfg.port === 4003 || cfg.port === 7496;
+    setPresetIsLive(guessedLive);
+    setPresetName(
+      guessedLive
+        ? language === "zh"
+          ? "实盘服务器"
+          : "Live Server"
+        : language === "zh"
+          ? "模拟盘服务器"
+          : "Paper Server"
+    );
+    setAddingPreset(true);
+  };
+
+  const handleConfirmSavePreset = async () => {
+    const cfg = buildBrokerConfig();
+    const name = presetName.trim();
+    if (!name) return;
+    const saved = await saveGatewayProfile({
+      id: `gw-${Date.now()}`,
+      name,
+      host: cfg.host,
+      port: cfg.port,
+      clientId: cfg.clientId,
+      isLive: presetIsLive,
     });
+    if (saved) {
+      await saveBrokerConfig(cfg);
+      setAddingPreset(false);
+      setPresetName("");
+      pushToast("success", t.presetSavedToast, `${name} (${cfg.host}:${cfg.port})`);
+    }
   };
 
   const navItems: { id: SettingsTab; label: string; icon: React.ReactNode }[] = [
@@ -450,36 +499,127 @@ export const SettingsWindow: React.FC = () => {
                   </div>
                 </div>
 
-                {/* Quick Presets */}
+                {/* Saved Gateway Profiles (SQLite-persisted Paper & Live servers) */}
                 <div className="flex flex-col gap-2">
-                  <span className="text-[11px] text-[var(--text-secondary)]">
-                    {t.gatewayPresetsLabel}
-                  </span>
-                  <div className="grid grid-cols-2 gap-2.5">
-                    {GATEWAY_PRESETS.map((p) => {
-                      const active = host === p.host && Number(port) === p.port;
-                      return (
+                  <div className="flex items-center justify-between gap-2">
+                    <span className="text-[11px] text-[var(--text-secondary)]">
+                      {t.gatewayPresetsLabel}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handleOpenAddPreset}
+                      className="flex items-center gap-1 h-6.5 px-2.5 text-[11px] font-semibold border border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[var(--color-gold)] hover:brightness-110 rounded-[5px] cursor-pointer"
+                    >
+                      <Plus className="h-3 w-3" />
+                      <span>{t.saveAsPresetBtn}</span>
+                    </button>
+                  </div>
+
+                  {addingPreset && (
+                    <div className="flex flex-wrap items-center gap-2 rounded-[6px] border border-[var(--color-gold)]/50 bg-[var(--bg-elevated)] p-2.5">
+                      <input
+                        type="text"
+                        value={presetName}
+                        onChange={(e) => setPresetName(e.target.value)}
+                        placeholder={t.presetNamePlaceholder}
+                        className="h-8 flex-1 min-w-[140px] px-2.5 text-[12px] bg-[var(--bg-canvas)] border border-[var(--border-hairline)] text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none rounded-[5px]"
+                      />
+                      <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 rounded-[5px]">
                         <button
-                          key={`${p.host}:${p.port}`}
                           type="button"
+                          onClick={() => setPresetIsLive(false)}
+                          className={`px-2 py-1 text-[10px] font-bold rounded-[4px] cursor-pointer ${
+                            !presetIsLive
+                              ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
+                              : "text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          PAPER
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setPresetIsLive(true)}
+                          className={`px-2 py-1 text-[10px] font-bold rounded-[4px] cursor-pointer ${
+                            presetIsLive
+                              ? "bg-[var(--color-down)] text-white"
+                              : "text-[var(--text-secondary)]"
+                          }`}
+                        >
+                          LIVE
+                        </button>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => void handleConfirmSavePreset()}
+                        className="h-8 px-3 bg-[var(--color-gold)] text-[var(--color-gold-ink)] text-[11px] font-bold rounded-[5px] cursor-pointer hover:brightness-110"
+                      >
+                        {t.presetSaveConfirm}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setAddingPreset(false)}
+                        className="h-8 px-2 text-[11px] text-[var(--text-muted)] hover:text-[var(--text-primary)] cursor-pointer"
+                      >
+                        {t.cancel}
+                      </button>
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-2 gap-2.5">
+                    {gatewayProfiles.map((p) => {
+                      const active =
+                        host.trim() === p.host &&
+                        Number(port) === p.port &&
+                        Number(clientId) === p.clientId;
+                      return (
+                        <div
+                          key={p.id}
                           onClick={() => {
                             setHost(p.host);
                             setPort(String(p.port));
+                            setClientId(String(p.clientId));
                           }}
-                          className={`flex items-center justify-between px-3.5 py-2.5 border text-[11px] cursor-pointer rounded-[6px] transition-colors ${
+                          className={`group flex items-center justify-between px-3.5 py-2.5 border text-[11px] cursor-pointer rounded-[6px] transition-colors ${
                             active
                               ? "border-[var(--color-gold)] bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
                               : "border-[var(--border-hairline)] bg-[var(--bg-canvas)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
                           }`}
                         >
                           <div className="flex flex-col items-start min-w-0">
-                            <span className="font-semibold truncate">
-                              {language === "zh" ? p.labelZh : p.labelEn}
+                            <div className="flex items-center gap-1.5 max-w-full">
+                              <span className="font-semibold truncate">{p.name}</span>
+                              <span
+                                className={`px-1 py-0.25 text-[9px] font-bold rounded-xs shrink-0 ${
+                                  p.isLive
+                                    ? "bg-[var(--color-down)] text-white"
+                                    : "bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-muted)]"
+                                }`}
+                              >
+                                {p.isLive ? "LIVE" : "PAPER"}
+                              </span>
+                            </div>
+                            <span className="font-num text-[10px] opacity-80 truncate max-w-full">
+                              {p.host} · ID:{p.clientId}
                             </span>
-                            <span className="font-num text-[10px] opacity-80">{p.host}</span>
                           </div>
-                          <span className="font-num text-[12px] font-bold ml-2">:{p.port}</span>
-                        </button>
+                          <div className="flex items-center gap-1.5 ml-2 shrink-0">
+                            <span className="font-num text-[12px] font-bold">:{p.port}</span>
+                            {gatewayProfiles.length > 1 && (
+                              <button
+                                type="button"
+                                title={t.presetDeletedToast}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void deleteGatewayProfile(p.id);
+                                  pushToast("info", t.presetDeletedToast, p.name);
+                                }}
+                                className="flex h-5 w-5 items-center justify-center rounded-[4px] opacity-0 group-hover:opacity-100 text-[var(--text-muted)] hover:text-[var(--color-down)] hover:bg-[var(--color-down-soft)] transition-all cursor-pointer"
+                              >
+                                <Trash2 className="h-3 w-3" />
+                              </button>
+                            )}
+                          </div>
+                        </div>
                       );
                     })}
                   </div>

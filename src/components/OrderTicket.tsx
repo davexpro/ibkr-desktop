@@ -1,13 +1,24 @@
 import React, { useEffect, useState } from "react";
-import { AlertTriangle, ArrowUpRight, ChevronDown, ChevronUp, Lock, Minus, Plus } from "lucide-react";
+import {
+  AlertTriangle,
+  ArrowUpRight,
+  ChevronDown,
+  ChevronUp,
+  Lock,
+  Minus,
+  Plus,
+  Table2,
+} from "lucide-react";
 import {
   formatCurrency,
   formatQty,
+  formatSignedCurrency,
+  formatSignedPct,
   formatTickPrice,
   getTickDecimals,
   snapToTick,
 } from "../lib/format";
-import { getDict } from "../lib/i18n";
+import { DEFAULT_INDEX_OPTION_CLASS, getDict, inferAssetSecType } from "../lib/i18n";
 import { useTradingStore } from "../store/useTradingStore";
 import type { OrderSide, OrderType, TimeInForceKind } from "../types/trading";
 import { ResizeHandle } from "./ResizeHandle";
@@ -61,7 +72,10 @@ export const OrderTicket: React.FC = () => {
 
   const currentPos = positions.find((p) => !p.isOption && p.symbol === activeSymbol);
   const heldQty = Math.abs(currentPos?.quantity ?? 0);
-  const isFuture = !isOptMode && (quote?.secType === "FUT" || currentPos?.secType === "FUT");
+  const assetSecType = inferAssetSecType(activeSymbol, quote?.secType || currentPos?.secType);
+  const isIndex = !isOptMode && assetSecType === "IND";
+  const isFuture = !isOptMode && assetSecType === "FUT";
+  const defaultIdxOptClass = DEFAULT_INDEX_OPTION_CLASS[activeSymbol] || activeSymbol;
 
   const activeBid = isOptMode ? (selectedOption?.bid ?? 0) : (quote?.bid ?? 0);
   const activeBidSize = isOptMode ? (selectedOption?.bidSize ?? 0) : (quote?.bidSize ?? 0);
@@ -69,7 +83,7 @@ export const OrderTicket: React.FC = () => {
   const activeAskSize = isOptMode ? (selectedOption?.askSize ?? 0) : (quote?.askSize ?? 0);
   const activeLast = isOptMode ? (selectedOption?.last ?? 0) : (quote?.last ?? 0);
   const multiplier = isOptMode
-    ? 100
+    ? Math.max(1, selectedOption?.multiplier ?? 100)
     : Math.max(1, quote?.multiplier ?? currentPos?.multiplier ?? 1);
   const minTick = isOptMode
     ? activeLast >= 3
@@ -321,7 +335,10 @@ export const OrderTicket: React.FC = () => {
                     : selectedOption.expiryLabelEn.split(" ")[0],
                 strike: selectedOption.strike,
                 right: selectedOption.right,
-                multiplier: 100,
+                multiplier: Math.max(1, selectedOption.multiplier ?? 100),
+                tradingClass: selectedOption.tradingClass || "",
+                exchange: selectedOption.exchange || "",
+                isFuturesOption: Boolean(selectedOption.isFuturesOption),
               }
             : null,
         estimatedPrice: effectivePrice > 0 ? effectivePrice : null,
@@ -385,32 +402,123 @@ export const OrderTicket: React.FC = () => {
       style={{ width: `${orderTicketWidth}px` }}
       className="flex shrink-0 flex-col bg-[var(--bg-panel)] overflow-hidden"
     >
-      {/* Top Asset Mode Switch: 正股交易 | 期权选约 ↗ */}
+      {/* Top Asset Mode Switch: adapts cleanly for Equity / Futures / Index */}
       <div className="grid grid-cols-2 h-13 shrink-0 border-b border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-2 gap-1.5">
         <button
           type="button"
           onClick={() => setTicketAssetMode("stock")}
-          className={`text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] ${
+          className={`text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] truncate px-1 ${
             !isOptMode
               ? "bg-[var(--bg-panel)] text-[var(--text-primary)] border border-[var(--border-strong)]"
               : "text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
           }`}
         >
-          {t.stockTrade}
+          {isIndex ? t.indexOverview : isFuture ? t.futuresTrade : t.stockTrade}
         </button>
         <button
           type="button"
           onClick={() => void openOptionsWindow(activeSymbol)}
-          className={`flex items-center justify-center gap-1 text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] ${
-            isOptMode
-              ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
+          className={`flex items-center justify-center gap-1 text-[12px] font-semibold transition-colors cursor-pointer rounded-[5px] truncate px-1 ${
+            isOptMode || isIndex
+              ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] hover:brightness-110"
               : "text-[var(--color-gold)] hover:bg-[var(--color-gold-soft)]"
           }`}
         >
-          <span>{t.optionSelect}</span>
-          <ArrowUpRight className="h-3.5 w-3.5" />
+          <span className="truncate">
+            {isIndex
+              ? `${t.indexOptionSelect} ${defaultIdxOptClass}`
+              : isFuture
+                ? t.futuresOptionSelect
+                : t.optionSelect}
+          </span>
+          <ArrowUpRight className="h-3.5 w-3.5 shrink-0" />
         </button>
       </div>
+
+      {/* Index Non-Tradeable Spot Panel (Direct Gateway to Index Options e.g. SPXW / NDXP / RUTW) */}
+      {isIndex ? (
+        <div className="flex flex-1 min-h-0 flex-col justify-between overflow-y-auto terminal-scroll p-4 gap-4">
+          <div className="flex flex-col gap-3.5">
+            <div className="rounded-[6px] border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-3.5 flex flex-col gap-2">
+              <div className="flex items-center justify-between">
+                <span className="font-num text-[15px] font-bold text-[var(--text-primary)]">
+                  {activeSymbol}
+                </span>
+                <span className="px-2 py-0.5 text-[10px] font-semibold rounded-[4px] bg-sky-500/15 text-sky-400 border border-sky-500/35">
+                  {t.usIndex}
+                </span>
+              </div>
+              <div className="flex items-baseline justify-between gap-2">
+                <span
+                  className={`font-num text-[22px] font-bold ${
+                    (quote?.change ?? 0) > 0
+                      ? "text-[var(--color-up)]"
+                      : (quote?.change ?? 0) < 0
+                        ? "text-[var(--color-down)]"
+                        : "text-[var(--text-primary)]"
+                  }`}
+                >
+                  {formatTickPrice(quote?.last, minTick)}
+                </span>
+                {quote && (
+                  <span
+                    className={`font-num text-[12px] font-semibold ${
+                      quote.change > 0
+                        ? "text-[var(--color-up)]"
+                        : quote.change < 0
+                          ? "text-[var(--color-down)]"
+                          : "text-[var(--text-secondary)]"
+                    }`}
+                  >
+                    {formatSignedCurrency(quote.change)} ({formatSignedPct(quote.changePct)})
+                  </span>
+                )}
+              </div>
+              <div className="grid grid-cols-3 gap-2 pt-2 border-t border-[var(--border-hairline)]/60 text-[11px]">
+                <div className="flex flex-col">
+                  <span className="text-[10px] text-[var(--text-muted)]">{t.prevClose}</span>
+                  <span className="font-num font-semibold text-[var(--text-primary)]">
+                    {formatTickPrice(quote?.prevClose, minTick)}
+                  </span>
+                </div>
+                <div className="flex flex-col">
+                  <span className="text-[10px] text-[var(--text-muted)]">{t.dayHigh}</span>
+                  <span className="font-num font-semibold text-[var(--color-up)]">
+                    {formatTickPrice(quote?.dayHigh, minTick)}
+                  </span>
+                </div>
+                <div className="flex flex-col">
+                  <span className="text-[10px] text-[var(--text-muted)]">{t.dayLow}</span>
+                  <span className="font-num font-semibold text-[var(--color-down)]">
+                    {formatTickPrice(quote?.dayLow, minTick)}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            <div className="rounded-[6px] border border-[var(--color-gold)]/40 bg-[var(--color-gold-soft)]/50 p-3.5 flex flex-col gap-2">
+              <div className="text-[12px] font-semibold text-[var(--color-gold)]">
+                {t.indexNotTradeableTitle}
+              </div>
+              <p className="text-[11px] text-[var(--text-secondary)] leading-relaxed m-0">
+                {t.indexNotTradeableDesc(activeSymbol, defaultIdxOptClass)}
+              </p>
+            </div>
+          </div>
+
+          <button
+            type="button"
+            disabled={!connected}
+            onClick={() => void openOptionsWindow(activeSymbol)}
+            className="flex h-10 w-full items-center justify-center gap-2 rounded-[6px] bg-[var(--color-gold)] text-[var(--color-gold-ink)] text-[13px] font-bold hover:brightness-110 transition-all cursor-pointer disabled:opacity-50"
+          >
+            <Table2 className="h-4 w-4" />
+            <span>{t.openIndexOptionsBtn(activeSymbol, defaultIdxOptClass)}</span>
+            <ArrowUpRight className="h-4 w-4" />
+          </button>
+        </div>
+      ) : (
+        <>
 
       {/* Selected Option Contract Summary + Greeks (only in Option mode) */}
       {isOptMode && (
@@ -498,6 +606,18 @@ export const OrderTicket: React.FC = () => {
           </span>
         </button>
       </div>
+
+      {/* Futures Contract Specs Strip (Multiplier & Tick Dollar Value) */}
+      {isFuture && (
+        <div className="flex items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-elevated)]/80 px-3.5 py-1.5 text-[11px] font-num shrink-0">
+          <span className="font-semibold text-[var(--color-gold)]">
+            {t.futuresPointValue(multiplier)}
+          </span>
+          <span className="text-[var(--text-secondary)]">
+            {t.futuresTickValue(minTick, (minTick * multiplier).toFixed(2))}
+          </span>
+        </div>
+      )}
 
       {/* Main Order Form Body */}
       <form
@@ -791,6 +911,28 @@ export const OrderTicket: React.FC = () => {
               </span>
             </div>
 
+            {isFuture && (
+              <div className="grid grid-cols-4 gap-1.5">
+                {[1, 2, 5, 10].map((lots) => (
+                  <button
+                    key={lots}
+                    type="button"
+                    onClick={() => {
+                      setQtyInput(String(lots));
+                      setAwaitingConfirm(false);
+                    }}
+                    className={`h-7 font-num text-[11px] font-semibold border rounded-[4px] cursor-pointer ${
+                      Number(qtyInput) === lots
+                        ? "border-[var(--color-gold)] bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                        : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)]"
+                    }`}
+                  >
+                    {lots} {unitLabel}
+                  </button>
+                ))}
+              </div>
+            )}
+
             {/* Binance-style Warm Gold Slider */}
             <div className="pt-1">
               <input
@@ -922,7 +1064,9 @@ export const OrderTicket: React.FC = () => {
                     : "cursor-pointer"
                 }`}
               >
-                <span className="text-[12px] text-[var(--text-secondary)]">{t.outsideRth}</span>
+                <span className="text-[12px] text-[var(--text-secondary)]">
+                  {isFuture ? t.futuresOutsideRth : t.outsideRth}
+                </span>
                 <button
                   type="button"
                   role="switch"
@@ -963,7 +1107,11 @@ export const OrderTicket: React.FC = () => {
         <div className="flex flex-col gap-2.5 pt-2 border-t border-[var(--border-hairline)]/60">
           <div className="flex items-center justify-between text-[12px]">
             <span className="text-[var(--text-muted)]">
-              {isOptMode ? t.estPremium : t.estAmount}
+              {isOptMode
+                ? t.estPremium
+                : isFuture
+                  ? `${t.futuresNotionalLabel} (×${multiplier})`
+                  : t.estAmount}
             </span>
             <span className="font-num text-[14px] font-bold text-[var(--text-primary)]">
               {formatCurrency(estimatedAmount)}
@@ -1036,6 +1184,8 @@ export const OrderTicket: React.FC = () => {
           )}
         </div>
       </form>
+        </>
+      )}
 
       {/* Draggable divider between Order Ticket form and Margin Ratio card */}
       <ResizeHandle

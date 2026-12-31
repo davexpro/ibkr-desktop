@@ -43,7 +43,7 @@ impl AppState {
     }
 
     pub async fn connect_ibkr(&self, config: BrokerConfig) -> Result<BrokerStatus, String> {
-        let _ = self.set_ibkr_config(&config);
+        self.set_ibkr_config(&config)?;
         self.events.emit_config(&config);
 
         // Cleanly close and drop previous IBKR socket BEFORE reconnecting (prevents Error 326 client_id clash)

@@ -21,6 +21,17 @@ pub struct BrokerConfig {
     pub client_id: i32,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct GatewayProfile {
+    pub id: String,
+    pub name: String,
+    pub host: String,
+    pub port: u16,
+    pub client_id: i32,
+    pub is_live: bool,
+}
+
 impl Default for BrokerConfig {
     fn default() -> Self {
         Self {
@@ -88,6 +99,9 @@ fn default_market_data_mode() -> String {
 fn default_min_tick() -> f64 {
     0.01
 }
+fn default_option_multiplier() -> u32 {
+    100
+}
 
 /// Round any positive price strictly to the contract's nearest IBKR min_tick increment
 /// (prevents Error 110: "The price does not conform to the minimum price variation").
@@ -122,7 +136,7 @@ pub fn snap_to_tick(price: f64, min_tick: f64) -> f64 {
 pub fn is_live_ibkr_account(account_id: &str, port: u16) -> bool {
     let trimmed = account_id.trim().to_uppercase();
     if trimmed.is_empty() || trimmed == "—" {
-        return port == 4001 || port == 7496;
+        return port == 4001 || port == 4003 || port == 7496;
     }
     !trimmed.starts_with('D')
 }
@@ -409,6 +423,12 @@ pub struct OptionContractSpec {
     pub strike: f64,
     pub right: OptionRightKind,
     pub multiplier: u32,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default)]
+    pub exchange: String,
+    #[serde(default)]
+    pub is_futures_option: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -504,6 +524,8 @@ pub struct OptionExpiryInfo {
     pub label_en: String,
     pub dte: i32,
     pub is_monthly: bool,
+    #[serde(default)]
+    pub trading_class: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -511,6 +533,14 @@ pub struct OptionExpiryInfo {
 pub struct OptionLegQuote {
     pub contract_key: String,
     pub symbol: String,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default)]
+    pub exchange: String,
+    #[serde(default)]
+    pub is_futures_option: bool,
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: u32,
     pub expiry: String,
     pub expiry_label_zh: String,
     pub expiry_label_en: String,
@@ -544,6 +574,14 @@ pub struct OptionChainStrikeRow {
 #[serde(rename_all = "camelCase")]
 pub struct OptionChainSnapshot {
     pub symbol: String,
+    #[serde(default)]
+    pub sec_type: String,
+    #[serde(default)]
+    pub trading_class: String,
+    #[serde(default = "default_option_multiplier")]
+    pub multiplier: u32,
+    #[serde(default)]
+    pub is_futures_option: bool,
     pub underlying_price: f64,
     pub iv: Option<f64>,
     pub hv: Option<f64>,
@@ -613,5 +651,7 @@ mod tests {
         assert!(is_live_ibkr_account("U8492014", 4004));
         assert!(!is_live_ibkr_account("—", 4004));
         assert!(is_live_ibkr_account("—", 4001));
+        assert!(is_live_ibkr_account("—", 4003));
+        assert!(is_live_ibkr_account("—", 7496));
     }
 }

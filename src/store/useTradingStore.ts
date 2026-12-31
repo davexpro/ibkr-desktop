@@ -9,6 +9,7 @@ import type {
   BrokerConfig,
   BrokerStatus,
   CenterView,
+  GatewayProfile,
   Language,
   LogLevel,
   MacroTicker,
@@ -48,6 +49,7 @@ interface TradingState {
   connectionRevision: number;
   status: BrokerStatus;
   ibkrConfig: BrokerConfig;
+  gatewayProfiles: GatewayProfile[];
   watchlist: string[];
   watchlistCollapsed: boolean;
   watchlistWidth: number;
@@ -133,6 +135,10 @@ interface TradingState {
   selectOptionContract: (leg: OptionLegQuote, openTicket?: boolean) => void;
 
   connectBroker: (config?: BrokerConfig) => Promise<void>;
+  saveBrokerConfig: (config: BrokerConfig) => Promise<boolean>;
+  loadGatewayProfiles: () => Promise<void>;
+  saveGatewayProfile: (profile: GatewayProfile) => Promise<boolean>;
+  deleteGatewayProfile: (id: string) => Promise<void>;
   disconnectBroker: () => Promise<void>;
   addSymbol: (symbol: string) => Promise<void>;
   removeSymbol: (symbol: string) => Promise<void>;
@@ -198,6 +204,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     port: 4004,
     clientId: 101,
   },
+  gatewayProfiles: [],
   watchlist: [],
   watchlistCollapsed: false,
   watchlistWidth: 252,
@@ -425,18 +432,51 @@ export const useTradingStore = create<TradingState>((set, get) => ({
         }
       },
       onQuote: (quote) =>
-        set((state) => ({
-          quotes: {
-            ...state.quotes,
-            [quote.symbol]: quote,
-          },
-        })),
+        set((state) => {
+          const nextChain =
+            state.optionChain &&
+            state.optionChain.symbol === quote.symbol &&
+            quote.last > 0
+              ? { ...state.optionChain, underlyingPrice: quote.last }
+              : state.optionChain;
+          return {
+            quotes: {
+              ...state.quotes,
+              [quote.symbol]: quote,
+            },
+            optionChain: nextChain,
+          };
+        }),
       onBar: (barEvent) => {
         for (const sub of barSubscribers) {
           sub(barEvent);
         }
       },
       onMacro: (macroTickers) => set({ macroTickers }),
+      onOptionLeg: (leg) =>
+        set((state) => {
+          const chain = state.optionChain;
+          if (!chain || chain.symbol !== leg.symbol || chain.selectedExpiry !== leg.expiry) {
+            return state;
+          }
+          let updatedAny = false;
+          const rows = chain.rows.map((row) => {
+            if (Math.abs(row.strike - leg.strike) > 1e-4) return row;
+            updatedAny = true;
+            return leg.right === "C" ? { ...row, call: leg } : { ...row, put: leg };
+          });
+          if (!updatedAny) return state;
+
+          const nextSelected =
+            state.selectedOption && state.selectedOption.contractKey === leg.contractKey
+              ? leg
+              : state.selectedOption;
+
+          return {
+            optionChain: { ...chain, rows },
+            selectedOption: nextSelected,
+          };
+        }),
       onAccount: (account) => set({ account }),
       onPositions: (positions) => set({ positions }),
       onOrder: (order) =>
@@ -488,14 +528,16 @@ export const useTradingStore = create<TradingState>((set, get) => ({
     });
 
     try {
-      const [status, ibkrConfig, prefs, watchlist, snapshot, macroTickers] = await Promise.all([
-        brokerApi.getBrokerStatus(),
-        brokerApi.getBrokerConfig(),
-        brokerApi.getAppPreferences(),
-        brokerApi.getWatchlist(),
-        brokerApi.getAccountSnapshot(),
-        brokerApi.getMacroTickers(),
-      ]);
+      const [status, ibkrConfig, gatewayProfiles, prefs, watchlist, snapshot, macroTickers] =
+        await Promise.all([
+          brokerApi.getBrokerStatus(),
+          brokerApi.getBrokerConfig(),
+          brokerApi.getGatewayProfiles(),
+          brokerApi.getAppPreferences(),
+          brokerApi.getWatchlist(),
+          brokerApi.getAccountSnapshot(),
+          brokerApi.getMacroTickers(),
+        ]);
 
       const prefTheme: ThemeMode =
         prefs.themeMode === "light" || prefs.themeMode === "dark" || prefs.themeMode === "system"
@@ -512,6 +554,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
         status,
         connectionRevision: status.connected ? state.connectionRevision + 1 : state.connectionRevision,
         ibkrConfig,
+        gatewayProfiles,
         watchlist,
         watchlistCollapsed: prefs.watchlistCollapsed,
         watchlistWidth: prefs.watchlistWidth || 228,
@@ -758,25 +801,26 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       get().pushToast("warn", "需要桌面运行环境", "请使用 `npm run tauri dev` 启动。");
       return;
     }
+    const targetCfg = config ?? get().ibkrConfig;
     set({
       connecting: true,
+      ibkrConfig: targetCfg,
       quotes: {},
       macroTickers: [],
       optionChain: null,
       selectedOption: null,
     });
     try {
-      const status = await brokerApi.connectBroker(config);
-      const nextCfg = config ?? get().ibkrConfig;
+      const status = await brokerApi.connectBroker(targetCfg);
       set((state) => ({
         status,
-        ibkrConfig: nextCfg,
+        ibkrConfig: targetCfg,
         connecting: false,
         connectionRevision: state.connectionRevision + 1,
       }));
       get().pushToast(
         "success",
-        `已连接 IBKR (${nextCfg.host}:${nextCfg.port})`,
+        `已连接 IBKR (${targetCfg.host}:${targetCfg.port})`,
         status.message
       );
       await get().refreshSnapshot();
@@ -784,6 +828,57 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       const msg = err instanceof Error ? err.message : String(err);
       set({ connecting: false });
       get().pushToast("error", "连接 IBKR 失败", msg);
+    }
+  },
+
+  saveBrokerConfig: async (config) => {
+    if (!isTauriRuntime()) {
+      set({ ibkrConfig: config });
+      return true;
+    }
+    try {
+      const saved = await brokerApi.saveBrokerConfig(config);
+      set({ ibkrConfig: saved });
+      void get().loadStorageInfo();
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "保存网关配置失败", msg);
+      return false;
+    }
+  },
+
+  loadGatewayProfiles: async () => {
+    if (!isTauriRuntime()) return;
+    try {
+      const gatewayProfiles = await brokerApi.getGatewayProfiles();
+      set({ gatewayProfiles });
+    } catch {
+      // ignore
+    }
+  },
+
+  saveGatewayProfile: async (profile) => {
+    if (!isTauriRuntime()) return false;
+    try {
+      const gatewayProfiles = await brokerApi.saveGatewayProfile(profile);
+      set({ gatewayProfiles });
+      return true;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "保存服务器预设失败", msg);
+      return false;
+    }
+  },
+
+  deleteGatewayProfile: async (id) => {
+    if (!isTauriRuntime()) return;
+    try {
+      const gatewayProfiles = await brokerApi.deleteGatewayProfile(id);
+      set({ gatewayProfiles });
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", "删除服务器预设失败", msg);
     }
   },
 

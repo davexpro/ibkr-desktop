@@ -1,5 +1,48 @@
 import type { Language, Timeframe } from "../types/trading";
 
+export const KNOWN_INDEX_SYMBOLS = new Set(["SPX", "VIX", "NDX", "RUT", "XSP", "OEX", "DJI", "INDU"]);
+export const KNOWN_FUTURE_SYMBOLS = new Set([
+  "MNQ",
+  "MES",
+  "NQ",
+  "ES",
+  "RTY",
+  "M2K",
+  "YM",
+  "MYM",
+  "GC",
+  "MGC",
+  "CL",
+  "MCL",
+  "SI",
+  "SIL",
+  "NG",
+  "ZB",
+  "ZN",
+  "6E",
+  "6J",
+  "6B",
+]);
+
+export const DEFAULT_INDEX_OPTION_CLASS: Record<string, string> = {
+  SPX: "SPXW",
+  NDX: "NDXP",
+  RUT: "RUTW",
+  VIX: "VIXW",
+  XSP: "XSP",
+  OEX: "OEX",
+};
+
+export function inferAssetSecType(symbol: string, explicitSecType?: string): "STK" | "IND" | "FUT" {
+  if (explicitSecType === "IND" || explicitSecType === "FUT" || explicitSecType === "STK") {
+    return explicitSecType;
+  }
+  const sym = symbol.trim().toUpperCase();
+  if (KNOWN_INDEX_SYMBOLS.has(sym)) return "IND";
+  if (KNOWN_FUTURE_SYMBOLS.has(sym)) return "FUT";
+  return "STK";
+}
+
 export const COMPANY_NAMES: Record<string, { zh: string; en: string }> = {
   NVDA: { zh: "英伟达", en: "NVIDIA Corp." },
   AAPL: { zh: "苹果公司", en: "Apple Inc." },
@@ -13,11 +56,34 @@ export const COMPANY_NAMES: Record<string, { zh: string; en: string }> = {
   GOOGL: { zh: "谷歌", en: "Alphabet Inc." },
   NFLX: { zh: "奈飞", en: "Netflix Inc." },
   AVGO: { zh: "博通", en: "Broadcom Inc." },
+  SPX: { zh: "标普500指数", en: "S&P 500 Index" },
+  VIX: { zh: "恐慌指数", en: "CBOE Volatility Index" },
+  NDX: { zh: "纳斯达克100指数", en: "Nasdaq-100 Index" },
+  RUT: { zh: "罗素2000指数", en: "Russell 2000 Index" },
+  XSP: { zh: "迷你标普指数", en: "Mini-SPX Index" },
+  OEX: { zh: "标普100指数", en: "S&P 100 Index" },
+  MNQ: { zh: "微型纳指期货", en: "Micro E-mini Nasdaq" },
+  MES: { zh: "微型标普期货", en: "Micro E-mini S&P 500" },
+  NQ: { zh: "E-mini 纳指期货", en: "E-mini Nasdaq-100" },
+  ES: { zh: "E-mini 标普期货", en: "E-mini S&P 500" },
+  YM: { zh: "E-mini 道指期货", en: "E-mini Dow" },
+  MYM: { zh: "微型道指期货", en: "Micro E-mini Dow" },
+  RTY: { zh: "E-mini 罗素期货", en: "E-mini Russell 2000" },
+  M2K: { zh: "微型罗素期货", en: "Micro Russell 2000" },
+  GC: { zh: "COMEX 黄金期货", en: "Gold Futures" },
+  MGC: { zh: "微型黄金期货", en: "Micro Gold Futures" },
+  CL: { zh: "WTI 原油期货", en: "Crude Oil Futures" },
+  MCL: { zh: "微型原油期货", en: "Micro Crude Oil" },
+  SI: { zh: "COMEX 白银期货", en: "Silver Futures" },
 };
 
-export function getCompanySubtitle(symbol: string, lang: Language): string {
-  const entry = COMPANY_NAMES[symbol.toUpperCase()];
+export function getCompanySubtitle(symbol: string, lang: Language, secType?: string): string {
+  const sym = symbol.toUpperCase();
+  const entry = COMPANY_NAMES[sym];
   if (entry) return entry[lang];
+  const inferred = inferAssetSecType(sym, secType);
+  if (inferred === "IND") return lang === "zh" ? "美股指数" : "US Index";
+  if (inferred === "FUT") return lang === "zh" ? "CME/美盘期货" : "US Futures";
   return lang === "zh" ? "美股标的" : "US Equity";
 }
 
@@ -69,9 +135,13 @@ const ZH = {
   colLast: "最新价",
   colChgPct: "涨跌幅",
   optionBadge: "期",
+  indexBadgeShort: "指",
+  futureBadgeShort: "货",
   watchlistEmpty: "自选股为空，输入美股代码添加",
   watchlistSummary: (total: number, held: number) => `共 ${total} 只 · 持仓 ${held} 只`,
   sessionRth: "美股常规盘",
+  sessionGlobex: "Globex 23h",
+  sessionIndex: "指数行情",
 
   usEquity: "美股",
   usFuture: "期货",
@@ -99,6 +169,7 @@ const ZH = {
   stopLossLine: "止损 STP",
   trailLine: "跟踪止损",
   loadingBars: "加载 K 线中...",
+  barCountdownTip: "当前 K 线剩余倒计时",
   clearDrawings: "清除画线",
 
   // Options Chain
@@ -123,10 +194,29 @@ const ZH = {
   daysLeft: (d: number) => `剩余 ${d} 天`,
   multiplierLabel: "乘数 100",
   selectOptionHint: "请在期权链中点击任意看涨/看跌行以选择合约",
+  liveStreamTag: "实时",
 
   // Order Ticket
   stockTrade: "正股交易",
+  futuresTrade: "期货交易",
+  indexOverview: "指数行情",
   optionSelect: "期权选约",
+  futuresOptionSelect: "期货期权",
+  indexOptionSelect: "指数期权",
+  indexNotTradeableTitle: "现货指数不可直接买卖",
+  indexNotTradeableDesc: (sym: string, tc: string) =>
+    `${sym} 为现金结算基准指数，无法直接下正股单。请使用 ${tc} 指数期权链（支持 0DTE / 周度 / 月度）进行交易。`,
+  openIndexOptionsBtn: (sym: string, tc: string) => `打开 ${sym} (${tc}) 期权链`,
+  futuresPointValue: (mult: number) => `乘数 $${mult}/点`,
+  futuresTickValue: (tick: number, tickVal: string) => `跳动 ${tick} ($${tickVal}/跳)`,
+  futuresOutsideRth: "允许电子盘非常规时段 (ETH / Globex)",
+  futuresNotionalLabel: "合约名义价值",
+  indexOptionTag: "指数期权",
+  futuresOptionTag: "期货期权 FOP",
+  equityOptionTag: "美股期权",
+  multiplierValue: (m: number) => `乘数 ${m}`,
+  contractUnitNoteDynamic: (m: number, isFut: boolean) =>
+    isFut ? `1张 = ${m}/点` : `1张 = ${m}股`,
   bidOne: "买一",
   askOne: "卖一",
   buy: "买入",
@@ -229,6 +319,11 @@ const ZH = {
   portLabel: "端口 Port",
   clientIdLabel: "客户端 ID",
   gatewayPresetsLabel: "常用网关预设",
+  saveAsPresetBtn: "存为服务器预设",
+  presetNamePlaceholder: "输入名称（如：实盘服务器）",
+  presetSaveConfirm: "保存预设",
+  presetSavedToast: "网关预设已保存至 SQLite",
+  presetDeletedToast: "已删除网关预设",
   gatewayStatusCard: "实时连接状态",
   gatewayHint:
     "连接 IB Gateway / TWS 时，请确认已开启 Enable ActiveX and Socket Clients。常用端口：4004/4002（模拟盘）、4001（实盘）、7497（TWS 模拟）。",
@@ -337,9 +432,13 @@ const EN: typeof ZH = {
   colLast: "Last",
   colChgPct: "Chg%",
   optionBadge: "OPT",
+  indexBadgeShort: "IDX",
+  futureBadgeShort: "FUT",
   watchlistEmpty: "Watchlist is empty. Enter a US ticker above.",
   watchlistSummary: (total: number, held: number) => `${total} Symbols · ${held} Held`,
   sessionRth: "US Regular",
+  sessionGlobex: "Globex 23h",
+  sessionIndex: "Index Feed",
 
   usEquity: "US Equity",
   usFuture: "Future",
@@ -367,6 +466,7 @@ const EN: typeof ZH = {
   stopLossLine: "SL STP",
   trailLine: "TRAIL",
   loadingBars: "Loading bars...",
+  barCountdownTip: "Current bar close countdown",
   clearDrawings: "Clear Drawings",
 
   callsHeader: "CALLS",
@@ -390,9 +490,28 @@ const EN: typeof ZH = {
   daysLeft: (d: number) => `${d} DTE`,
   multiplierLabel: "Mult 100",
   selectOptionHint: "Click any Call or Put row in the chain to load contract",
+  liveStreamTag: "LIVE",
 
   stockTrade: "Equity",
+  futuresTrade: "Futures",
+  indexOverview: "Index",
   optionSelect: "Options",
+  futuresOptionSelect: "FOP Chain",
+  indexOptionSelect: "Idx Options",
+  indexNotTradeableTitle: "Spot Index Is Not Directly Tradeable",
+  indexNotTradeableDesc: (sym: string, tc: string) =>
+    `${sym} is a cash-settled benchmark index. Trade via the ${tc} index options chain (0DTE / weekly / monthly) instead.`,
+  openIndexOptionsBtn: (sym: string, tc: string) => `Open ${sym} (${tc}) Options Chain`,
+  futuresPointValue: (mult: number) => `Mult $${mult}/pt`,
+  futuresTickValue: (tick: number, tickVal: string) => `Tick ${tick} ($${tickVal})`,
+  futuresOutsideRth: "Allow Extended Hours (ETH / Globex)",
+  futuresNotionalLabel: "Contract Notional",
+  indexOptionTag: "Index Option",
+  futuresOptionTag: "Futures Option (FOP)",
+  equityOptionTag: "Equity Option",
+  multiplierValue: (m: number) => `Mult ${m}`,
+  contractUnitNoteDynamic: (m: number, isFut: boolean) =>
+    isFut ? `1 ct = $${m}/pt` : `1 ct = ${m} sh`,
   bidOne: "Bid",
   askOne: "Ask",
   buy: "BUY",
@@ -491,7 +610,12 @@ const EN: typeof ZH = {
   hostLabel: "Host",
   portLabel: "Port",
   clientIdLabel: "Client ID",
-  gatewayPresetsLabel: "Quick Presets",
+  gatewayPresetsLabel: "Saved Gateway Profiles",
+  saveAsPresetBtn: "Save as Profile",
+  presetNamePlaceholder: "Profile name (e.g. Live Server)",
+  presetSaveConfirm: "Save Profile",
+  presetSavedToast: "Gateway profile saved to SQLite",
+  presetDeletedToast: "Gateway profile removed",
   gatewayStatusCard: "Live Connection Status",
   gatewayHint:
     "For IB Gateway / TWS, ensure Enable ActiveX and Socket Clients is checked. Common ports: 4004/4002 (Paper), 4001 (Live), 7497 (TWS Paper).",

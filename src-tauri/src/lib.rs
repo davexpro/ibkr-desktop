@@ -19,13 +19,22 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
-            if window.label() == "main" {
-                if let tauri::WindowEvent::CloseRequested { .. } = event {
+            if let tauri::WindowEvent::CloseRequested { .. } = event {
+                if window.label() == "main" {
                     for label in ["settings", "options"] {
                         if let Some(child) = window.app_handle().get_webview_window(label) {
                             let _ = child.close();
                         }
                     }
+                } else if window.label() == "options" {
+                    let app_handle = window.app_handle().clone();
+                    tauri::async_runtime::spawn(async move {
+                        if let Some(state) = app_handle.try_state::<std::sync::Arc<AppState>>() {
+                            if let Some(broker) = state.broker.read().await.clone() {
+                                let _ = broker.unsubscribe_option_chain().await;
+                            }
+                        }
+                    });
                 }
             }
         })
@@ -34,6 +43,10 @@ pub fn run() {
             commands::disconnect_broker,
             commands::get_broker_status,
             commands::get_broker_config,
+            commands::save_broker_config,
+            commands::get_gateway_profiles,
+            commands::save_gateway_profile,
+            commands::delete_gateway_profile,
             commands::get_app_preferences,
             commands::save_app_preferences,
             commands::open_child_window,
@@ -45,6 +58,7 @@ pub fn run() {
             commands::subscribe_quotes,
             commands::fetch_bars,
             commands::fetch_option_chain,
+            commands::unsubscribe_option_chain,
             commands::get_macro_tickers,
             commands::place_order,
             commands::modify_order,

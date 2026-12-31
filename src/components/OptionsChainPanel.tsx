@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 import { RefreshCw } from "lucide-react";
 import { formatPrice, formatVolume } from "../lib/format";
 import { getDict } from "../lib/i18n";
@@ -16,6 +16,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
 }) => {
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
   const connected = useTradingStore((s) => s.status.connected);
+  const connectionRevision = useTradingStore((s) => s.connectionRevision);
   const optionChain = useTradingStore((s) => s.optionChain);
   const loading = useTradingStore((s) => s.optionChainLoading);
   const selectedOption = useTradingStore((s) => s.selectedOption);
@@ -26,8 +27,22 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
   const [nearOnly, setNearOnly] = useState(false);
   const [liquidOnly, setLiquidOnly] = useState(false);
   const [showGreeks, setShowGreeks] = useState(!compact);
+  const lastLoadedKeyRef = useRef<string>("");
 
   const t = getDict(language);
+
+  // Auto-load real IBKR option chain whenever panel mounts, symbol changes, or connection resets
+  useEffect(() => {
+    if (!connected || !activeSymbol) return;
+    const key = `${activeSymbol}:${connectionRevision}`;
+    if (optionChain && optionChain.symbol === activeSymbol) {
+      lastLoadedKeyRef.current = key;
+      return;
+    }
+    if (loading || lastLoadedKeyRef.current === key) return;
+    lastLoadedKeyRef.current = key;
+    void loadOptionChain(activeSymbol, null);
+  }, [connected, activeSymbol, connectionRevision, optionChain, loading, loadOptionChain]);
 
   const visibleRows = useMemo(() => {
     if (!optionChain) return [];
@@ -64,18 +79,24 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
 
   if (!optionChain) {
     return (
-      <div className="flex flex-1 flex-col items-center justify-center gap-2 bg-[var(--bg-canvas)] text-[var(--text-muted)] text-[12px]">
-        <span>
-          {!connected
-            ? t.chartOfflineTitle
-            : loading
-              ? `${t.viewOptions}...`
-              : t.selectOptionHint}
-        </span>
+      <div className="flex flex-1 flex-col items-center justify-center gap-2.5 bg-[var(--bg-canvas)] text-[var(--text-muted)] text-[12px]">
+        <div className="flex items-center gap-2">
+          {loading && <RefreshCw className="h-3.5 w-3.5 animate-spin text-[var(--color-gold)]" />}
+          <span>
+            {!connected
+              ? t.chartOfflineTitle
+              : loading
+                ? `${t.viewOptions} (${activeSymbol})...`
+                : t.selectOptionHint}
+          </span>
+        </div>
         {connected && !loading && (
           <button
             type="button"
-            onClick={() => void loadOptionChain(activeSymbol, null)}
+            onClick={() => {
+              lastLoadedKeyRef.current = "";
+              void loadOptionChain(activeSymbol, null);
+            }}
             className="h-7 px-3 rounded-[5px] border border-[var(--color-gold)]/50 bg-[var(--color-gold-soft)] text-[11px] font-semibold text-[var(--color-gold)] cursor-pointer hover:brightness-110"
           >
             {t.refreshSnapshot} {activeSymbol}
@@ -87,17 +108,25 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
 
   return (
     <div className="flex flex-1 min-h-0 flex-col bg-[var(--bg-canvas)] overflow-hidden">
-      {/* Expiry Date Strip + Filters */}
-      <div className="flex shrink-0 items-center justify-between gap-3 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2.5 overflow-x-auto">
-        <div className="flex items-center gap-1.5 shrink-0">
+      {/* Expiry Date Strip (independently scrollable so leftmost 0DTE pill never clips) + Filters */}
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-[var(--border-hairline)] bg-[var(--bg-panel)] px-3.5 py-2">
+        <div className="flex flex-1 min-w-0 items-center gap-1.5 overflow-x-auto terminal-scroll py-0.5 pr-1">
           {optionChain.expiries.map((exp) => {
             const active = exp.expiry === optionChain.selectedExpiry;
+            const tooltip = [
+              exp.expiry,
+              t.daysLeft(exp.dte),
+              exp.tradingClass || undefined,
+            ]
+              .filter(Boolean)
+              .join(" · ");
             return (
               <button
                 key={exp.expiry}
                 type="button"
+                title={tooltip}
                 onClick={() => loadOptionChain(activeSymbol, exp.expiry)}
-                className={`h-7 px-2.5 font-num text-[11px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap border ${
+                className={`h-7 px-2.5 font-num text-[11px] font-semibold transition-colors cursor-pointer rounded-[4px] whitespace-nowrap shrink-0 border ${
                   active
                     ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)] border-[var(--color-gold)]"
                     : "bg-[var(--bg-elevated)] text-[var(--text-secondary)] border-[var(--border-hairline)] hover:text-[var(--text-primary)]"
@@ -109,7 +138,7 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
           })}
         </div>
 
-        <div className="flex items-center gap-1.5 shrink-0">
+        <div className="flex items-center gap-1.5 shrink-0 pl-2 border-l border-[var(--border-hairline)]">
           <button
             type="button"
             onClick={() => setNearOnly((v) => !v)}
@@ -145,6 +174,16 @@ export const OptionsChainPanel: React.FC<OptionsChainPanelProps> = ({
               {t.filterGreeks}
             </button>
           )}
+          <span
+            className="hidden sm:inline-flex items-center gap-1.5 h-7 px-2 rounded-[4px] border border-[var(--color-up)]/35 bg-[var(--color-up-soft)] text-[10px] font-semibold text-[var(--color-up)] select-none"
+            title={t.liveStreamTag}
+          >
+            <span className="relative flex h-1.5 w-1.5">
+              <span className="absolute inline-flex h-full w-full animate-ping rounded-full bg-[var(--color-up)] opacity-70" />
+              <span className="relative inline-flex h-1.5 w-1.5 rounded-full bg-[var(--color-up)]" />
+            </span>
+            <span>{t.liveStreamTag}</span>
+          </span>
           <button
             type="button"
             onClick={() => loadOptionChain(activeSymbol, optionChain.selectedExpiry)}
