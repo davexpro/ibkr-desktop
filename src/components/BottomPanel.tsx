@@ -1,20 +1,30 @@
 import React, { useState } from "react";
-import { ArrowUpRight, RefreshCw, Trash2, XCircle } from "lucide-react";
+import { ArrowUpRight, Check, Minus, Pencil, Plus, RefreshCw, Trash2, X, XCircle } from "lucide-react";
 import {
   formatClock,
-  formatPrice,
   formatQty,
   formatSignedCurrency,
   formatSignedPct,
+  formatTickPrice,
+  getTickDecimals,
+  snapToTick,
 } from "../lib/format";
 import { getDict } from "../lib/i18n";
 import { useTradingStore } from "../store/useTradingStore";
+import type { OpenOrder, Position, TimeInForceKind } from "../types/trading";
 import { OptionsChainPanel } from "./OptionsChainPanel";
 
 type BottomTab = "positions" | "orders" | "options" | "history" | "logs";
 
 export const BottomPanel: React.FC = () => {
   const [tab, setTab] = useState<BottomTab>("positions");
+  const [editingOrderId, setEditingOrderId] = useState<number | null>(null);
+  const [editQty, setEditQty] = useState<string>("");
+  const [editLimit, setEditLimit] = useState<string>("");
+  const [editStop, setEditStop] = useState<string>("");
+  const [editTif, setEditTif] = useState<TimeInForceKind>("DAY");
+  const [editOutsideRth, setEditOutsideRth] = useState<boolean>(false);
+  const [savingEdit, setSavingEdit] = useState<boolean>(false);
 
   const positions = useTradingStore((s) => s.positions);
   const orders = useTradingStore((s) => s.orders);
@@ -23,10 +33,12 @@ export const BottomPanel: React.FC = () => {
   const activeSymbol = useTradingStore((s) => s.activeSymbol);
   const bottomPanelHeight = useTradingStore((s) => s.bottomPanelHeight);
   const language = useTradingStore((s) => s.language);
+  const readOnlyMode = useTradingStore((s) => s.readOnlyMode);
 
   const setActiveSymbol = useTradingStore((s) => s.setActiveSymbol);
   const openOptionsWindow = useTradingStore((s) => s.openOptionsWindow);
   const placeOrder = useTradingStore((s) => s.placeOrder);
+  const modifyOrder = useTradingStore((s) => s.modifyOrder);
   const cancelOrder = useTradingStore((s) => s.cancelOrder);
   const refreshSnapshot = useTradingStore((s) => s.refreshSnapshot);
   const clearLogs = useTradingStore((s) => s.clearLogs);
@@ -38,19 +50,91 @@ export const BottomPanel: React.FC = () => {
   );
   const filledHistory = orders.filter((o) => o.status === "Filled" || o.status === "Cancelled");
 
-  const handleClosePosition = async (symbol: string, qty: number) => {
-    if (Math.abs(qty) <= 0) return;
+  const handleClosePosition = async (pos: Position) => {
+    if (readOnlyMode || Math.abs(pos.quantity) <= 0) return;
     await placeOrder({
-      symbol,
-      side: qty > 0 ? "SELL" : "BUY",
+      symbol: pos.symbol,
+      side: pos.quantity > 0 ? "SELL" : "BUY",
       orderType: "MKT",
-      quantity: Math.abs(qty),
+      quantity: Math.abs(pos.quantity),
       limitPrice: null,
       stopPrice: null,
       tif: "DAY",
       outsideRth: false,
       optionContract: null,
+      contractId: pos.contractId && pos.contractId > 0 ? pos.contractId : null,
+      estimatedPrice: pos.marketPrice > 0 ? pos.marketPrice : pos.avgCost,
     });
+  };
+
+  const beginEditOrder = (ord: OpenOrder) => {
+    if (readOnlyMode) return;
+    const tick = ord.minTick && ord.minTick > 0 ? ord.minTick : 0.01;
+    const dec = Math.max(2, getTickDecimals(tick));
+    setEditingOrderId(ord.orderId);
+    setEditQty(String(ord.quantity));
+    setEditLimit(ord.limitPrice != null ? ord.limitPrice.toFixed(dec) : "");
+    setEditStop(ord.stopPrice != null ? ord.stopPrice.toFixed(dec) : "");
+    setEditTif(ord.tif || "DAY");
+    setEditOutsideRth(ord.outsideRth);
+  };
+
+  const cancelEditOrder = () => {
+    setEditingOrderId(null);
+    setSavingEdit(false);
+  };
+
+  const stepEditPrice = (ord: OpenOrder, deltaSteps: number) => {
+    const tick = ord.minTick && ord.minTick > 0 ? ord.minTick : 0.01;
+    const dec = Math.max(2, getTickDecimals(tick));
+    if (ord.orderType === "STP") {
+      const base = Number.parseFloat(editStop) || ord.stopPrice || tick;
+      setEditStop(snapToTick(Math.max(tick, base + deltaSteps * tick), tick).toFixed(dec));
+    } else {
+      const base = Number.parseFloat(editLimit) || ord.limitPrice || tick;
+      setEditLimit(snapToTick(Math.max(tick, base + deltaSteps * tick), tick).toFixed(dec));
+    }
+  };
+
+  const handleSaveModify = async (ord: OpenOrder) => {
+    if (savingEdit || readOnlyMode) return;
+    const parsedQty = Number.parseFloat(editQty);
+    if (!Number.isFinite(parsedQty) || parsedQty <= 0) return;
+
+    const tick = ord.minTick && ord.minTick > 0 ? ord.minTick : 0.01;
+    const parsedLmt = Number.parseFloat(editLimit);
+    const parsedStp = Number.parseFloat(editStop);
+
+    const nextLimit =
+      ord.orderType === "LMT" && Number.isFinite(parsedLmt) && parsedLmt > 0
+        ? snapToTick(parsedLmt, tick)
+        : ord.limitPrice;
+    const nextStop =
+      (ord.orderType === "STP" || ord.orderType === "TRAIL") &&
+      Number.isFinite(parsedStp) &&
+      parsedStp > 0
+        ? snapToTick(parsedStp, tick)
+        : ord.stopPrice;
+
+    setSavingEdit(true);
+    try {
+      const updated = await modifyOrder({
+        orderId: ord.orderId,
+        quantity: parsedQty,
+        limitPrice: nextLimit,
+        stopPrice: nextStop,
+        tif: editTif,
+        outsideRth:
+          ord.isOption || ord.orderType === "MKT" || ord.orderType === "TRAIL"
+            ? false
+            : editOutsideRth,
+      });
+      if (updated) {
+        setEditingOrderId(null);
+      }
+    } finally {
+      setSavingEdit(false);
+    }
   };
 
   return (
@@ -155,7 +239,13 @@ export const BottomPanel: React.FC = () => {
                   return (
                     <tr
                       key={pos.displaySymbol}
-                      onClick={() => setActiveSymbol(pos.symbol)}
+                      onClick={() => {
+                        if (pos.isOption) {
+                          void openOptionsWindow(pos.symbol);
+                        } else {
+                          setActiveSymbol(pos.symbol);
+                        }
+                      }}
                       className={`cursor-pointer transition-colors ${
                         isSelected ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
                       }`}
@@ -167,15 +257,20 @@ export const BottomPanel: React.FC = () => {
                             {t.optionBadge}
                           </span>
                         )}
+                        {!pos.isOption && pos.secType === "FUT" && (
+                          <span className="ml-2 px-1.5 py-0.5 text-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--color-gold)] rounded-xs">
+                            {t.usFuture}
+                          </span>
+                        )}
                       </td>
                       <td className="px-4 py-2.5 font-num text-right text-[var(--text-primary)]">
                         {formatQty(pos.quantity)}
                       </td>
                       <td className="px-4 py-2.5 font-num text-right text-[var(--text-secondary)]">
-                        ${formatPrice(pos.avgCost)}
+                        ${formatTickPrice(pos.avgCost, pos.minTick)}
                       </td>
                       <td className="px-4 py-2.5 font-num text-right font-semibold text-[var(--text-primary)]">
-                        ${formatPrice(pos.marketPrice)}
+                        ${formatTickPrice(pos.marketPrice, pos.minTick)}
                       </td>
                       <td className={`px-4 py-2.5 font-num text-right font-semibold ${pnlColor}`}>
                         {formatSignedCurrency(pos.unrealizedPnl)}
@@ -186,11 +281,13 @@ export const BottomPanel: React.FC = () => {
                       <td className="px-4 py-2.5 text-right">
                         <button
                           type="button"
+                          disabled={readOnlyMode}
+                          title={readOnlyMode ? t.readOnlyGuardMsg : t.closePosBtn}
                           onClick={(e) => {
                             e.stopPropagation();
-                            handleClosePosition(pos.symbol, pos.quantity);
+                            void handleClosePosition(pos);
                           }}
-                          className="h-7 px-3 text-[11px] font-medium bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-primary)] hover:border-[var(--color-down)] hover:text-[var(--color-down)] transition-colors cursor-pointer rounded-[4px]"
+                          className="h-7 px-3 text-[11px] font-medium bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-primary)] hover:border-[var(--color-down)] hover:text-[var(--color-down)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed rounded-[4px]"
                         >
                           {t.closePosBtn}
                         </button>
@@ -229,6 +326,8 @@ export const BottomPanel: React.FC = () => {
                 {(tab === "orders" ? workingOrders : filledHistory).map((ord) => {
                   const canCancel =
                     ord.status === "Submitted" || ord.status === "PreSubmitted";
+                  const isEditing = tab === "orders" && editingOrderId === ord.orderId;
+                  const ordTick = ord.minTick && ord.minTick > 0 ? ord.minTick : 0.01;
                   const sideClass =
                     ord.side === "BUY" ? "text-[var(--color-up)]" : "text-[var(--color-down)]";
                   const statusBadge =
@@ -238,72 +337,265 @@ export const BottomPanel: React.FC = () => {
                         ? "bg-[var(--bg-elevated)] text-[var(--text-muted)]"
                         : "bg-[var(--color-gold-soft)] text-[var(--color-gold)]";
 
+                  const priceDisplay =
+                    ord.avgFillPrice != null
+                      ? `$${formatTickPrice(ord.avgFillPrice, ord.minTick)}`
+                      : ord.orderType === "TRAIL"
+                        ? ord.trailingPercent != null
+                          ? `-${ord.trailingPercent.toFixed(2)}%${ord.stopPrice != null ? ` ($${formatTickPrice(ord.stopPrice, ord.minTick)})` : ""}`
+                          : ord.trailingAmount != null
+                            ? `-$${formatTickPrice(ord.trailingAmount, ord.minTick)}${ord.stopPrice != null ? ` ($${formatTickPrice(ord.stopPrice, ord.minTick)})` : ""}`
+                            : "TRAIL"
+                        : ord.limitPrice != null
+                          ? `$${formatTickPrice(ord.limitPrice, ord.minTick)}`
+                          : ord.stopPrice != null
+                            ? `$${formatTickPrice(ord.stopPrice, ord.minTick)}`
+                            : "MKT";
+
                   return (
-                    <tr
-                      key={ord.orderId}
-                      onClick={() => setActiveSymbol(ord.symbol)}
-                      className="hover:bg-[var(--bg-hover)] cursor-pointer transition-colors"
-                    >
-                      <td className="px-4 py-2.5 font-num text-[var(--text-secondary)]">
-                        #{ord.orderId}
-                      </td>
-                      <td className="px-4 py-2.5 font-num font-bold text-[var(--text-primary)]">
-                        {ord.contractLabel}
-                      </td>
-                      <td className={`px-4 py-2.5 font-num font-bold ${sideClass}`}>
-                        {ord.side === "BUY" ? t.buy : t.sell}
-                      </td>
-                      <td className="px-4 py-2.5 font-num text-[var(--text-secondary)]">
-                        {ord.orderType}
-                        <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-muted)] rounded-xs">
-                          {ord.tif || "DAY"}
-                        </span>
-                        {ord.outsideRth && (
-                          <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--color-gold)] rounded-xs">
-                            EXT
+                    <React.Fragment key={ord.orderId}>
+                      <tr
+                        onClick={() => {
+                          if (ord.isOption) {
+                            void openOptionsWindow(ord.symbol);
+                          } else {
+                            setActiveSymbol(ord.symbol);
+                          }
+                        }}
+                        className={`cursor-pointer transition-colors ${
+                          isEditing ? "bg-[var(--bg-active)]" : "hover:bg-[var(--bg-hover)]"
+                        }`}
+                      >
+                        <td className="px-4 py-2.5 font-num text-[var(--text-secondary)]">
+                          #{ord.orderId}
+                          {ord.parentId != null && ord.parentId > 0 && (
+                            <span
+                              title={`Parent #${ord.parentId}`}
+                              className="ml-1.5 px-1.5 py-0.25 text-[9px] font-semibold bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-muted)] rounded-xs"
+                            >
+                              {t.bracketChildTag} #{ord.parentId}
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-num font-bold text-[var(--text-primary)]">
+                          {ord.contractLabel}
+                        </td>
+                        <td className={`px-4 py-2.5 font-num font-bold ${sideClass}`}>
+                          {ord.side === "BUY" ? t.buy : t.sell}
+                        </td>
+                        <td className="px-4 py-2.5 font-num text-[var(--text-secondary)]">
+                          {ord.orderType}
+                          <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--text-muted)] rounded-xs">
+                            {ord.tif || "DAY"}
                           </span>
-                        )}
-                      </td>
-                      <td className="px-4 py-2.5 font-num text-right text-[var(--text-primary)]">
-                        {formatQty(ord.filled)} / {formatQty(ord.quantity)}
-                      </td>
-                      <td className="px-4 py-2.5 font-num text-right text-[var(--text-primary)]">
-                        {ord.avgFillPrice != null
-                          ? `$${formatPrice(ord.avgFillPrice)}`
-                          : ord.limitPrice != null
-                            ? `$${formatPrice(ord.limitPrice)}`
-                            : ord.stopPrice != null
-                              ? `$${formatPrice(ord.stopPrice)}`
-                              : "MKT"}
-                      </td>
-                      <td className="px-4 py-2.5">
-                        <span
-                          className={`inline-block px-2 py-0.5 font-num text-[11px] font-semibold rounded-[4px] ${statusBadge}`}
-                        >
-                          {ord.status}
-                        </span>
-                      </td>
-                      <td className="px-4 py-2.5 font-num text-right text-[var(--text-muted)]">
-                        {formatClock(ord.timestamp)}
-                      </td>
-                      <td className="px-4 py-2.5 text-right">
-                        {canCancel ? (
-                          <button
-                            type="button"
-                            onClick={(e) => {
-                              e.stopPropagation();
-                              cancelOrder(ord.orderId);
-                            }}
-                            className="inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-semibold bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-primary)] hover:border-[var(--color-down)] hover:text-[var(--color-down)] transition-colors cursor-pointer rounded-[4px]"
+                          {ord.outsideRth && (
+                            <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[var(--bg-elevated)] border border-[var(--border-hairline)] text-[var(--color-gold)] rounded-xs">
+                              EXT
+                            </span>
+                          )}
+                          {ord.ocaGroup && (
+                            <span className="ml-1.5 px-1.5 py-0.5 text-[10px] bg-[var(--color-gold-soft)] text-[var(--color-gold)] rounded-xs">
+                              OCA
+                            </span>
+                          )}
+                        </td>
+                        <td className="px-4 py-2.5 font-num text-right text-[var(--text-primary)]">
+                          {formatQty(ord.filled)} / {formatQty(ord.quantity)}
+                        </td>
+                        <td className="px-4 py-2.5 font-num text-right text-[var(--text-primary)]">
+                          {priceDisplay}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <span
+                            className={`inline-block px-2 py-0.5 font-num text-[11px] font-semibold rounded-[4px] ${statusBadge}`}
                           >
-                            <XCircle className="h-3.5 w-3.5" />
-                            {t.cancelOrderBtn}
-                          </button>
-                        ) : (
-                          <span className="text-[11px] text-[var(--text-muted)]">—</span>
-                        )}
-                      </td>
-                    </tr>
+                            {ord.status}
+                          </span>
+                        </td>
+                        <td className="px-4 py-2.5 font-num text-right text-[var(--text-muted)]">
+                          {formatClock(ord.timestamp)}
+                        </td>
+                        <td className="px-4 py-2.5 text-right">
+                          {canCancel ? (
+                            <div className="inline-flex items-center justify-end gap-1.5">
+                              {tab === "orders" && (
+                                <button
+                                  type="button"
+                                  disabled={readOnlyMode}
+                                  title={readOnlyMode ? t.readOnlyGuardMsg : t.modifyOrderBtn}
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    if (isEditing) {
+                                      cancelEditOrder();
+                                    } else {
+                                      beginEditOrder(ord);
+                                    }
+                                  }}
+                                  className={`inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-semibold border transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed rounded-[4px] ${
+                                    isEditing
+                                      ? "border-[var(--color-gold)] bg-[var(--color-gold-soft)] text-[var(--color-gold)]"
+                                      : "bg-[var(--bg-elevated)] border-[var(--border-strong)] text-[var(--text-primary)] hover:border-[var(--color-gold)] hover:text-[var(--color-gold)]"
+                                  }`}
+                                >
+                                  <Pencil className="h-3 w-3" />
+                                  {t.modifyOrderBtn}
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={readOnlyMode}
+                                title={readOnlyMode ? t.readOnlyGuardMsg : t.cancelOrderBtn}
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  void cancelOrder(ord.orderId);
+                                }}
+                                className="inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-semibold bg-[var(--bg-elevated)] border border-[var(--border-strong)] text-[var(--text-primary)] hover:border-[var(--color-down)] hover:text-[var(--color-down)] transition-colors cursor-pointer disabled:opacity-40 disabled:cursor-not-allowed rounded-[4px]"
+                              >
+                                <XCircle className="h-3.5 w-3.5" />
+                                {t.cancelOrderBtn}
+                              </button>
+                            </div>
+                          ) : (
+                            <span className="text-[11px] text-[var(--text-muted)]">—</span>
+                          )}
+                        </td>
+                      </tr>
+
+                      {isEditing && (
+                        <tr className="bg-[var(--bg-elevated)]/90 border-b border-[var(--color-gold)]/40">
+                          <td colSpan={9} className="px-4 py-2.5">
+                            <div
+                              onClick={(e) => e.stopPropagation()}
+                              className="flex flex-wrap items-center justify-between gap-3"
+                            >
+                              <div className="flex flex-wrap items-center gap-3">
+                                <span className="text-[11px] font-semibold text-[var(--color-gold)] whitespace-nowrap">
+                                  {t.modifyOrderTitle} #{ord.orderId}
+                                </span>
+
+                                <div className="flex items-center gap-1.5">
+                                  <label
+                                    htmlFor={`mod-qty-${ord.orderId}`}
+                                    className="text-[11px] text-[var(--text-muted)]"
+                                  >
+                                    {t.modifyQtyLabel}
+                                  </label>
+                                  <input
+                                    id={`mod-qty-${ord.orderId}`}
+                                    type="number"
+                                    min="1"
+                                    step="1"
+                                    value={editQty}
+                                    onChange={(e) => setEditQty(e.target.value)}
+                                    className="h-7 w-20 px-2 font-num text-[12px] font-semibold text-right bg-[var(--bg-canvas)] border border-[var(--border-strong)] text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none rounded-[4px]"
+                                  />
+                                </div>
+
+                                {(ord.orderType === "LMT" || ord.orderType === "STP") && (
+                                  <div className="flex items-center gap-1.5">
+                                    <label
+                                      htmlFor={`mod-px-${ord.orderId}`}
+                                      className="text-[11px] text-[var(--text-muted)]"
+                                    >
+                                      {ord.orderType === "STP"
+                                        ? t.modifyStopLabel
+                                        : t.modifyPriceLabel}
+                                    </label>
+                                    <div className="flex items-center">
+                                      <button
+                                        type="button"
+                                        aria-label="Decrease modified price"
+                                        onClick={() => stepEditPrice(ord, -1)}
+                                        className="flex h-7 w-7 items-center justify-center border border-r-0 border-[var(--border-strong)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-l-[4px]"
+                                      >
+                                        <Minus className="h-3 w-3" />
+                                      </button>
+                                      <input
+                                        id={`mod-px-${ord.orderId}`}
+                                        type="number"
+                                        min={String(ordTick)}
+                                        step={String(ordTick)}
+                                        value={ord.orderType === "STP" ? editStop : editLimit}
+                                        onChange={(e) =>
+                                          ord.orderType === "STP"
+                                            ? setEditStop(e.target.value)
+                                            : setEditLimit(e.target.value)
+                                        }
+                                        className="h-7 w-24 px-2 font-num text-[12px] font-semibold text-center bg-[var(--bg-canvas)] border border-[var(--border-strong)] text-[var(--text-primary)] focus:border-[var(--color-gold)] focus:outline-none"
+                                      />
+                                      <button
+                                        type="button"
+                                        aria-label="Increase modified price"
+                                        onClick={() => stepEditPrice(ord, 1)}
+                                        className="flex h-7 w-7 items-center justify-center border border-l-0 border-[var(--border-strong)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-r-[4px]"
+                                      >
+                                        <Plus className="h-3 w-3" />
+                                      </button>
+                                    </div>
+                                    {ordTick !== 0.01 && (
+                                      <span className="font-num text-[10px] text-[var(--color-gold)]">
+                                        {t.minTickLabel} {ordTick}
+                                      </span>
+                                    )}
+                                  </div>
+                                )}
+
+                                <div className="flex items-center border border-[var(--border-hairline)] bg-[var(--bg-canvas)] p-0.5 rounded-[4px]">
+                                  {(["DAY", "GTC"] as const).map((item) => (
+                                    <button
+                                      key={item}
+                                      type="button"
+                                      onClick={() => setEditTif(item)}
+                                      className={`px-2 py-0.5 font-num text-[10px] font-bold rounded-[3px] cursor-pointer ${
+                                        editTif === item
+                                          ? "bg-[var(--color-gold)] text-[var(--color-gold-ink)]"
+                                          : "text-[var(--text-muted)] hover:text-[var(--text-primary)]"
+                                      }`}
+                                    >
+                                      {item}
+                                    </button>
+                                  ))}
+                                </div>
+
+                                {!ord.isOption &&
+                                  ord.orderType !== "MKT" &&
+                                  ord.orderType !== "TRAIL" && (
+                                    <label className="inline-flex items-center gap-1.5 text-[11px] text-[var(--text-secondary)] cursor-pointer select-none">
+                                      <input
+                                        type="checkbox"
+                                        checked={editOutsideRth}
+                                        onChange={(e) => setEditOutsideRth(e.target.checked)}
+                                        className="accent-[var(--color-gold)] cursor-pointer"
+                                      />
+                                      <span>EXT</span>
+                                    </label>
+                                  )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  disabled={savingEdit || readOnlyMode}
+                                  onClick={() => void handleSaveModify(ord)}
+                                  className="inline-flex h-7 items-center gap-1 px-3 text-[11px] font-bold bg-[var(--color-gold)] text-[var(--color-gold-ink)] hover:brightness-110 cursor-pointer disabled:opacity-50 rounded-[4px]"
+                                >
+                                  <Check className="h-3.5 w-3.5" />
+                                  {t.modifySaveBtn}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={cancelEditOrder}
+                                  className="inline-flex h-7 items-center gap-1 px-2.5 text-[11px] font-medium border border-[var(--border-strong)] bg-[var(--bg-panel)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] cursor-pointer rounded-[4px]"
+                                >
+                                  <X className="h-3.5 w-3.5" />
+                                  {t.modifyCancelBtn}
+                                </button>
+                              </div>
+                            </div>
+                          </td>
+                        </tr>
+                      )}
+                    </React.Fragment>
                   );
                 })}
 

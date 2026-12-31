@@ -10,6 +10,7 @@ import type {
   BrokerConfig,
   BrokerStatus,
   MacroTicker,
+  ModifyOrderRequest,
   OpenOrder,
   OptionChainSnapshot,
   OrderRequest,
@@ -145,6 +146,9 @@ export const brokerApi = {
   },
   placeOrder(req: OrderRequest): Promise<OpenOrder> {
     return invoke<OpenOrder>("place_order", { req });
+  },
+  modifyOrder(req: ModifyOrderRequest): Promise<OpenOrder> {
+    return invoke<OpenOrder>("modify_order", { req });
   },
   cancelOrder(orderId: number): Promise<void> {
     return invoke<void>("cancel_order", { orderId });

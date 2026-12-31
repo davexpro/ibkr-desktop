@@ -5,8 +5,8 @@ use tauri::{AppHandle, Emitter};
 
 use crate::models::{
     AccountSnapshot, AccountSummary, AppPreferences, Bar, BarEvent, BrokerConfig, BrokerMode,
-    BrokerStatus, LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, Position,
-    Quote, SymbolSearchItem, SystemLog, Timeframe,
+    BrokerStatus, LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder, OptionChainSnapshot,
+    OrderRequest, Position, Quote, SymbolSearchItem, SystemLog, Timeframe,
 };
 
 pub const EVENT_BROKER_STATUS: &str = "broker:status";
@@ -102,7 +102,10 @@ pub trait BrokerClient: Send + Sync {
     async fn get_macro_tickers(&self) -> Result<Vec<MacroTicker>, String>;
     async fn search_symbols(&self, query: &str) -> Result<Vec<SymbolSearchItem>, String>;
     async fn set_market_data_mode(&self, mode: &str) -> Result<(), String>;
+    async fn estimate_order_notional(&self, req: &OrderRequest) -> Option<(f64, f64, f64)>;
+    async fn estimate_modify_notional(&self, req: &ModifyOrderRequest) -> Option<(f64, f64, f64)>;
     async fn place_order(&self, req: OrderRequest) -> Result<OpenOrder, String>;
+    async fn modify_order(&self, req: ModifyOrderRequest) -> Result<OpenOrder, String>;
     async fn cancel_order(&self, order_id: i32) -> Result<(), String>;
     async fn get_account_snapshot(&self) -> Result<AccountSnapshot, String>;
 }

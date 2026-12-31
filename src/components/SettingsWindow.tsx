@@ -55,6 +55,7 @@ export const SettingsWindow: React.FC = () => {
   const maxOrderNotional = useTradingStore((s) => s.maxOrderNotional);
   const marketDataMode = useTradingStore((s) => s.marketDataMode);
   const showMacroBar = useTradingStore((s) => s.showMacroBar);
+  const readOnlyMode = useTradingStore((s) => s.readOnlyMode);
   const storageInfo = useTradingStore((s) => s.storageInfo);
 
   const connectBroker = useTradingStore((s) => s.connectBroker);
@@ -82,6 +83,7 @@ export const SettingsWindow: React.FC = () => {
   const [draftMaxNotional, setDraftMaxNotional] = useState(String(maxOrderNotional));
   const [draftDataMode, setDraftDataMode] = useState<MarketDataMode>(marketDataMode);
   const [draftMacroBar, setDraftMacroBar] = useState(showMacroBar);
+  const [draftReadOnly, setDraftReadOnly] = useState(readOnlyMode);
   const [saving, setSaving] = useState(false);
 
   // Bootstrap store for this child window
@@ -144,6 +146,7 @@ export const SettingsWindow: React.FC = () => {
     setDraftMaxNotional(String(maxOrderNotional));
     setDraftDataMode(marketDataMode);
     setDraftMacroBar(showMacroBar);
+    setDraftReadOnly(readOnlyMode);
   }, [
     defaultOrderQty,
     defaultTif,
@@ -152,6 +155,7 @@ export const SettingsWindow: React.FC = () => {
     maxOrderNotional,
     marketDataMode,
     showMacroBar,
+    readOnlyMode,
   ]);
 
   const commitPreferences = async (showToast = true) => {
@@ -170,6 +174,7 @@ export const SettingsWindow: React.FC = () => {
         maxOrderNotional: parsedMaxNotional,
         marketDataMode: draftDataMode,
         showMacroBar: draftMacroBar,
+        readOnlyMode: draftReadOnly,
       });
       if (showToast) {
         pushToast("success", t.settingsSavedToast);
@@ -342,8 +347,21 @@ export const SettingsWindow: React.FC = () => {
               <div className="font-num text-[10px] text-[var(--text-muted)] mt-1 truncate">
                 {status.host}:{status.port}
               </div>
-              <div className="font-num text-[10px] text-[var(--text-secondary)] mt-0.5 truncate">
-                {t.accountLabel}: {account.accountId}
+              <div className="font-num text-[10px] text-[var(--text-secondary)] mt-0.5 truncate flex items-center gap-1.5">
+                <span>
+                  {t.accountLabel}: {account.accountId}
+                </span>
+                {status.connected && (
+                  <span
+                    className={`px-1 py-0.25 text-[9px] font-bold rounded-xs ${
+                      account.isLive
+                        ? "bg-[var(--color-down)] text-white"
+                        : "bg-[var(--color-up-soft)] text-[var(--color-up)]"
+                    }`}
+                  >
+                    {account.isLive ? "LIVE" : "PAPER"}
+                  </span>
+                )}
               </div>
             </div>
           </nav>
@@ -558,6 +576,33 @@ export const SettingsWindow: React.FC = () => {
 
             {activeTab === "risk" && (
               <div className="flex flex-col gap-4 max-w-[600px]">
+                {/* One-Click Read-Only Lock Mode */}
+                <div className="flex flex-col gap-1.5 rounded-[6px] border border-[var(--color-gold)]/35 bg-[var(--bg-elevated)] px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="text-[12px] font-semibold text-[var(--text-primary)]">
+                      {t.readOnlySettingLabel}
+                    </span>
+                    <button
+                      type="button"
+                      role="switch"
+                      aria-checked={draftReadOnly}
+                      onClick={() => setDraftReadOnly((v) => !v)}
+                      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors cursor-pointer ${
+                        draftReadOnly ? "bg-[var(--color-gold)]" : "bg-[var(--border-strong)]"
+                      }`}
+                    >
+                      <span
+                        className={`inline-block h-3.5 w-3.5 transform rounded-full bg-[var(--bg-canvas)] transition-transform ${
+                          draftReadOnly ? "translate-x-4.5" : "translate-x-1"
+                        }`}
+                      />
+                    </button>
+                  </div>
+                  <p className="text-[11px] text-[var(--text-muted)] m-0 leading-relaxed">
+                    {t.readOnlySettingDesc}
+                  </p>
+                </div>
+
                 <div className="flex flex-col gap-1.5">
                   <label
                     htmlFor="pref-default-qty"

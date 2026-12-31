@@ -1,12 +1,15 @@
 import React from "react";
 import {
+  Lock,
   Minus,
   Monitor,
   Moon,
   RefreshCw,
   Settings,
+  ShieldAlert,
   Square,
   Sun,
+  Unlock,
   Unplug,
   X,
 } from "lucide-react";
@@ -23,11 +26,13 @@ export const TopBar: React.FC = () => {
   const account = useTradingStore((s) => s.account);
   const language = useTradingStore((s) => s.language);
   const themeMode = useTradingStore((s) => s.themeMode);
+  const readOnlyMode = useTradingStore((s) => s.readOnlyMode);
   const connectBroker = useTradingStore((s) => s.connectBroker);
   const disconnectBroker = useTradingStore((s) => s.disconnectBroker);
   const openSettingsWindow = useTradingStore((s) => s.openSettingsWindow);
   const setLanguage = useTradingStore((s) => s.setLanguage);
   const setThemeMode = useTradingStore((s) => s.setThemeMode);
+  const toggleReadOnlyMode = useTradingStore((s) => s.toggleReadOnlyMode);
 
   const t = getDict(language);
   const mac = isMacOS();
@@ -150,6 +155,43 @@ export const TopBar: React.FC = () => {
             {connecting ? t.connecting : status.connected ? t.connected : t.disconnected}
           </span>
         </div>
+
+        {/* Live vs Paper Account Environment Badge */}
+        {status.connected && (
+          <div
+            title={`${account.accountId} · ${account.isLive ? t.liveBannerWarning : t.paperAccountBadge}`}
+            className={`flex items-center gap-1.5 px-2.5 h-8 rounded-[6px] border text-[11px] font-bold tracking-wide shrink-0 whitespace-nowrap ${
+              account.isLive
+                ? "border-[var(--color-down)] bg-[var(--color-down)] text-white shadow-[0_0_12px_rgba(246,70,93,0.35)]"
+                : "border-[var(--color-up)]/40 bg-[var(--color-up-soft)] text-[var(--color-up)]"
+            }`}
+          >
+            {account.isLive && <ShieldAlert className="h-3.5 w-3.5 shrink-0" />}
+            <span>{account.isLive ? t.liveAccountBadge : t.paperAccountBadge}</span>
+          </div>
+        )}
+
+        {/* One-Click Read-Only Lock Toggle */}
+        <button
+          type="button"
+          aria-pressed={readOnlyMode}
+          onClick={() => void toggleReadOnlyMode()}
+          title={readOnlyMode ? t.readOnlyUnlockBtn : t.readOnlyLockBtn}
+          className={`flex items-center gap-1.5 px-2.5 h-8 text-[12px] font-semibold transition-colors cursor-pointer rounded-[6px] border shrink-0 whitespace-nowrap ${
+            readOnlyMode
+              ? "border-[var(--color-gold)] bg-[var(--color-gold)] text-[var(--color-gold-ink)] hover:brightness-110"
+              : "border-[var(--border-hairline)] bg-[var(--bg-elevated)] text-[var(--text-secondary)] hover:text-[var(--text-primary)] hover:border-[var(--border-strong)]"
+          }`}
+        >
+          {readOnlyMode ? (
+            <Lock className="h-3.5 w-3.5 shrink-0" />
+          ) : (
+            <Unlock className="h-3.5 w-3.5 shrink-0" />
+          )}
+          <span className="hidden 2xl:inline">
+            {readOnlyMode ? t.readOnlyLocked : t.readOnlyUnlocked}
+          </span>
+        </button>
 
         {/* Direct IBKR Connect / Reconnect Button (Zero Mock Mode) */}
         <button

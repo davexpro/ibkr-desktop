@@ -30,6 +30,7 @@ export interface AppPreferences {
   maxOrderNotional: number;
   marketDataMode: MarketDataMode;
   showMacroBar: boolean;
+  readOnlyMode: boolean;
 }
 
 export interface StorageInfo {
@@ -74,6 +75,7 @@ export interface Quote {
   impliedVol: number | null;
   secType?: string;
   multiplier?: number;
+  minTick?: number;
   session: string;
   timestamp: number;
 }
@@ -106,6 +108,7 @@ export interface BarEvent {
 
 export interface AccountSummary {
   accountId: string;
+  isLive: boolean;
   netLiq: number;
   buyingPower: number;
   cash: number;
@@ -122,8 +125,10 @@ export interface Position {
   symbol: string;
   displaySymbol: string;
   isOption: boolean;
+  contractId?: number;
   secType?: string;
   multiplier?: number;
+  minTick?: number;
   quantity: number;
   avgCost: number;
   marketPrice: number;
@@ -133,7 +138,7 @@ export interface Position {
 }
 
 export type OrderSide = "BUY" | "SELL";
-export type OrderType = "LMT" | "MKT" | "STP";
+export type OrderType = "LMT" | "MKT" | "STP" | "TRAIL";
 export type OptionRightKind = "C" | "P";
 
 export interface OptionContractSpec {
@@ -154,10 +159,26 @@ export interface OrderRequest {
   tif: TimeInForceKind;
   outsideRth: boolean;
   optionContract: OptionContractSpec | null;
+  contractId?: number | null;
+  estimatedPrice?: number | null;
+  trailingAmount?: number | null;
+  trailingPercent?: number | null;
+  takeProfitPrice?: number | null;
+  stopLossPrice?: number | null;
+}
+
+export interface ModifyOrderRequest {
+  orderId: number;
+  quantity: number;
+  limitPrice: number | null;
+  stopPrice: number | null;
+  tif: TimeInForceKind;
+  outsideRth: boolean;
 }
 
 export interface OpenOrder {
   orderId: number;
+  parentId?: number;
   symbol: string;
   contractLabel: string;
   isOption: boolean;
@@ -169,6 +190,10 @@ export interface OpenOrder {
   limitPrice: number | null;
   stopPrice: number | null;
   avgFillPrice: number | null;
+  trailingAmount?: number | null;
+  trailingPercent?: number | null;
+  minTick?: number;
+  ocaGroup?: string;
   tif: TimeInForceKind;
   outsideRth: boolean;
   status: string;

@@ -159,6 +159,7 @@ impl SqliteStore {
             ("max_order_notional", "100000"),
             ("market_data_mode", "delayed_frozen"),
             ("show_macro_bar", "true"),
+            ("read_only_mode", "false"),
         ];
         for (k, v) in defaults {
             let _ = conn.execute(
@@ -339,6 +340,9 @@ impl SqliteStore {
         let show_macro_bar = Self::get_setting_locked(&conn, "show_macro_bar")
             .map(|v| v == "true")
             .unwrap_or(def.show_macro_bar);
+        let read_only_mode = Self::get_setting_locked(&conn, "read_only_mode")
+            .map(|v| v == "true")
+            .unwrap_or(def.read_only_mode);
 
         Ok(AppPreferences {
             language,
@@ -357,6 +361,7 @@ impl SqliteStore {
             max_order_notional,
             market_data_mode,
             show_macro_bar,
+            read_only_mode,
         })
     }
 
@@ -430,6 +435,12 @@ impl SqliteStore {
             &conn,
             "show_macro_bar",
             if prefs.show_macro_bar { "true" } else { "false" },
+            now,
+        )?;
+        Self::upsert_setting_locked(
+            &conn,
+            "read_only_mode",
+            if prefs.read_only_mode { "true" } else { "false" },
             now,
         )?;
         Ok(())
@@ -506,6 +517,7 @@ mod tests {
             max_order_notional: 250_000.0,
             market_data_mode: "realtime".to_string(),
             show_macro_bar: false,
+            read_only_mode: true,
         };
         store.save_preferences(&prefs).unwrap();
         let loaded_prefs = store.get_preferences().unwrap();
@@ -515,6 +527,7 @@ mod tests {
         assert_eq!(loaded_prefs.max_order_notional, 250_000.0);
         assert_eq!(loaded_prefs.market_data_mode, "realtime");
         assert!(!loaded_prefs.show_macro_bar);
+        assert!(loaded_prefs.read_only_mode);
 
         let info = store.get_storage_info().unwrap();
         assert_eq!(info.watchlist_count, 6);

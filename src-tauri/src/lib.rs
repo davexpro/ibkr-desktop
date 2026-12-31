@@ -47,6 +47,7 @@ pub fn run() {
             commands::fetch_option_chain,
             commands::get_macro_tickers,
             commands::place_order,
+            commands::modify_order,
             commands::cancel_order,
             commands::get_account_snapshot,
         ])

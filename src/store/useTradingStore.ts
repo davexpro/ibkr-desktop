@@ -13,6 +13,7 @@ import type {
   LogLevel,
   MacroTicker,
   MarketDataMode,
+  ModifyOrderRequest,
   OpenOrder,
   OptionChainSnapshot,
   OptionLegQuote,
@@ -81,6 +82,7 @@ interface TradingState {
   maxOrderNotional: number;
   marketDataMode: MarketDataMode;
   showMacroBar: boolean;
+  readOnlyMode: boolean;
   storageInfo: StorageInfo | null;
   ticketPresetPrice: number | null;
   ticketPresetSide: OrderSide | null;
@@ -100,8 +102,10 @@ interface TradingState {
       maxOrderNotional: number;
       marketDataMode: MarketDataMode;
       showMacroBar: boolean;
+      readOnlyMode: boolean;
     }>
   ) => Promise<void>;
+  toggleReadOnlyMode: () => Promise<void>;
   resetLayoutSizes: () => void;
   loadStorageInfo: () => Promise<void>;
   searchSymbols: (query: string) => Promise<SymbolSearchItem[]>;
@@ -134,6 +138,7 @@ interface TradingState {
   removeSymbol: (symbol: string) => Promise<void>;
   fetchBars: (symbol: string, timeframe: Timeframe) => Promise<Bar[]>;
   placeOrder: (req: OrderRequest) => Promise<OpenOrder | null>;
+  modifyOrder: (req: ModifyOrderRequest) => Promise<OpenOrder | null>;
   cancelOrder: (orderId: number) => Promise<void>;
   refreshSnapshot: () => Promise<void>;
 }
@@ -143,6 +148,7 @@ const initialResolvedTheme = resolveTheme(initialThemeMode);
 
 const EMPTY_ACCOUNT: AccountSummary = {
   accountId: "—",
+  isLive: false,
   netLiq: 0,
   buyingPower: 0,
   cash: 0,
@@ -226,6 +232,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
   maxOrderNotional: 100_000,
   marketDataMode: "delayed_frozen",
   showMacroBar: true,
+  readOnlyMode: false,
   storageInfo: null,
   ticketPresetPrice: null,
   ticketPresetSide: null,
@@ -256,6 +263,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       maxOrderNotional: s.maxOrderNotional,
       marketDataMode: s.marketDataMode,
       showMacroBar: s.showMacroBar,
+      readOnlyMode: s.readOnlyMode,
     };
     brokerApi.saveAppPreferences(prefs).catch(() => {
       // Non-fatal preference write failure
@@ -283,6 +291,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       maxOrderNotional: s.maxOrderNotional,
       marketDataMode: s.marketDataMode,
       showMacroBar: s.showMacroBar,
+      readOnlyMode: s.readOnlyMode,
     };
     try {
       await brokerApi.saveAppPreferences(prefs);
@@ -291,6 +300,27 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       const msg = err instanceof Error ? err.message : String(err);
       get().pushToast("error", "保存设置失败", msg);
     }
+  },
+
+  toggleReadOnlyMode: async () => {
+    const next = !get().readOnlyMode;
+    await get().updatePreferences({ readOnlyMode: next });
+    const lang = get().language;
+    get().pushToast(
+      next ? "warn" : "info",
+      next
+        ? lang === "zh"
+          ? "已开启只读保护模式"
+          : "Read-Only Protection Enabled"
+        : lang === "zh"
+          ? "已解除只读锁定，恢复交易"
+          : "Read-Only Unlocked — Trading Active",
+      next
+        ? lang === "zh"
+          ? "Rust 后端已拦截所有下单、改单、撤单与平仓指令"
+          : "All place/modify/cancel/close commands are blocked in backend"
+        : undefined
+    );
   },
 
   resetLayoutSizes: () => {
@@ -445,6 +475,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
           maxOrderNotional: prefs.maxOrderNotional || 100_000,
           marketDataMode: prefs.marketDataMode === "realtime" ? "realtime" : "delayed_frozen",
           showMacroBar: prefs.showMacroBar ?? true,
+          readOnlyMode: prefs.readOnlyMode ?? false,
         });
       },
       onConfig: (ibkrConfig) => set({ ibkrConfig }),
@@ -499,6 +530,7 @@ export const useTradingStore = create<TradingState>((set, get) => ({
         maxOrderNotional: prefs.maxOrderNotional || 100_000,
         marketDataMode: prefs.marketDataMode === "realtime" ? "realtime" : "delayed_frozen",
         showMacroBar: prefs.showMacroBar ?? true,
+        readOnlyMode: prefs.readOnlyMode ?? false,
         account: snapshot.account,
         positions: snapshot.positions,
         orders: snapshot.openOrders,
@@ -846,20 +878,56 @@ export const useTradingStore = create<TradingState>((set, get) => ({
       const priceLabel =
         order.avgFillPrice != null
           ? `@ $${order.avgFillPrice.toFixed(2)}`
-          : order.limitPrice != null
-            ? `LMT $${order.limitPrice.toFixed(2)}`
-            : order.stopPrice != null
-              ? `STP $${order.stopPrice.toFixed(2)}`
-              : "MKT";
+          : order.orderType === "TRAIL"
+            ? order.trailingPercent != null
+              ? `TRAIL ${order.trailingPercent.toFixed(2)}%`
+              : order.trailingAmount != null
+                ? `TRAIL $${order.trailingAmount.toFixed(2)}`
+                : "TRAIL"
+            : order.limitPrice != null
+              ? `LMT $${order.limitPrice.toFixed(2)}`
+              : order.stopPrice != null
+                ? `STP $${order.stopPrice.toFixed(2)}`
+                : "MKT";
+      const bracketSuffix =
+        req.takeProfitPrice != null || req.stopLossPrice != null
+          ? ` · Bracket${req.takeProfitPrice != null ? ` TP $${req.takeProfitPrice.toFixed(2)}` : ""}${req.stopLossPrice != null ? ` SL $${req.stopLossPrice.toFixed(2)}` : ""}`
+          : "";
       get().pushToast(
         order.status === "Filled" ? "success" : "info",
         `#${order.orderId} ${order.side} ${order.quantity} ${order.contractLabel} (${order.status})`,
-        `${priceLabel}${order.outsideRth ? " · Outside RTH" : ""}`
+        `${priceLabel}${order.outsideRth ? " · Outside RTH" : ""}${bracketSuffix}`
       );
       return order;
     } catch (err) {
       const msg = err instanceof Error ? err.message : String(err);
       get().pushToast("error", `委托被拒绝 (${req.symbol})`, msg);
+      return null;
+    }
+  },
+
+  modifyOrder: async (req) => {
+    if (!isTauriRuntime()) {
+      get().pushToast("warn", "需要桌面运行环境", "改单需要运行 Tauri 桌面端。");
+      return null;
+    }
+    try {
+      const order = await brokerApi.modifyOrder(req);
+      const px =
+        order.limitPrice != null
+          ? `LMT $${order.limitPrice.toFixed(2)}`
+          : order.stopPrice != null
+            ? `STP $${order.stopPrice.toFixed(2)}`
+            : order.orderType;
+      get().pushToast(
+        "success",
+        `已修改挂单 #${order.orderId} (${order.contractLabel})`,
+        `${order.quantity} · ${px} · ${order.tif}`
+      );
+      return order;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      get().pushToast("error", `改单 #${req.orderId} 失败`, msg);
       return null;
     }
   },

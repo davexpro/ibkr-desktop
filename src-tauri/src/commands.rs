@@ -4,8 +4,8 @@ use tauri::{AppHandle, Manager, State, WebviewUrl, WebviewWindowBuilder};
 
 use crate::models::{
     AccountSnapshot, AccountSummary, AppPreferences, Bar, BrokerConfig, BrokerMode, BrokerStatus,
-    LogLevel, MacroTicker, OpenOrder, OptionChainSnapshot, OrderRequest, StorageInfo,
-    SymbolSearchItem, Timeframe,
+    LogLevel, MacroTicker, ModifyOrderRequest, OpenOrder, OptionChainSnapshot, OrderRequest,
+    StorageInfo, SymbolSearchItem, Timeframe,
 };
 use crate::state::AppState;
 
@@ -255,23 +255,23 @@ pub async fn place_order(
     req: OrderRequest,
     state: State<'_, Arc<AppState>>,
 ) -> Result<OpenOrder, String> {
+    let prefs = state.get_preferences();
+    if prefs.read_only_mode {
+        let msg = "只读保护已开启：当前禁止下单和平仓（点击顶部解锁图标可恢复交易）".to_string();
+        state.events.emit_log(LogLevel::Warn, "ReadOnly", &msg);
+        return Err(msg);
+    }
+
     let Some(broker) = state.broker.read().await.clone() else {
         return Err("未连接 IBKR 网关，无法提交委托".to_string());
     };
 
-    let prefs = state.get_preferences();
-    let ref_price = req.limit_price.or(req.stop_price).unwrap_or(0.0);
-    let multiplier = req
-        .option_contract
-        .as_ref()
-        .map(|o| o.multiplier.max(1) as f64)
-        .unwrap_or(1.0);
-    if ref_price > 0.0 {
-        let notional = req.quantity * ref_price * multiplier;
+    // Full backend RiskGuard covering LMT / MKT / STP / TRAIL across Stocks, Futures (real multiplier), and Options
+    if let Some((ref_price, multiplier, notional)) = broker.estimate_order_notional(&req).await {
         if notional > prefs.max_order_notional {
             let msg = format!(
-                "风控拦截：预估委托金额 ${:.2} 超过单笔风控上限 ${:.2}（可在「系统设置 → 交易与风控」调整）",
-                notional, prefs.max_order_notional
+                "风控拦截：预估名义金额 ${:.2}（{} × ${:.2} × 乘数 {:.0}）超过单笔上限 ${:.2}（可在「系统设置 → 交易与风控」调整）",
+                notional, req.quantity, ref_price, multiplier, prefs.max_order_notional
             );
             state.events.emit_log(LogLevel::Error, "RiskGuard", &msg);
             return Err(msg);
@@ -282,10 +282,47 @@ pub async fn place_order(
 }
 
 #[tauri::command]
+pub async fn modify_order(
+    req: ModifyOrderRequest,
+    state: State<'_, Arc<AppState>>,
+) -> Result<OpenOrder, String> {
+    let prefs = state.get_preferences();
+    if prefs.read_only_mode {
+        let msg = "只读保护已开启：当前禁止改单（点击顶部解锁图标可恢复交易）".to_string();
+        state.events.emit_log(LogLevel::Warn, "ReadOnly", &msg);
+        return Err(msg);
+    }
+
+    let Some(broker) = state.broker.read().await.clone() else {
+        return Err("未连接 IBKR 网关，无法改单".to_string());
+    };
+
+    if let Some((ref_price, multiplier, notional)) = broker.estimate_modify_notional(&req).await {
+        if notional > prefs.max_order_notional {
+            let msg = format!(
+                "风控拦截：改单后名义金额 ${:.2}（{} × ${:.2} × 乘数 {:.0}）超过单笔上限 ${:.2}",
+                notional, req.quantity, ref_price, multiplier, prefs.max_order_notional
+            );
+            state.events.emit_log(LogLevel::Error, "RiskGuard", &msg);
+            return Err(msg);
+        }
+    }
+
+    broker.modify_order(req).await
+}
+
+#[tauri::command]
 pub async fn cancel_order(
     order_id: i32,
     state: State<'_, Arc<AppState>>,
 ) -> Result<(), String> {
+    let prefs = state.get_preferences();
+    if prefs.read_only_mode {
+        let msg = "只读保护已开启：当前禁止撤单（点击顶部解锁图标可恢复交易）".to_string();
+        state.events.emit_log(LogLevel::Warn, "ReadOnly", &msg);
+        return Err(msg);
+    }
+
     let Some(broker) = state.broker.read().await.clone() else {
         return Err("未连接 IBKR 网关，无法撤单".to_string());
     };

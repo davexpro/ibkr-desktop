@@ -21,7 +21,13 @@ import {
   Trash2,
   TrendingUp,
 } from "lucide-react";
-import { formatPrice, formatSignedCurrency, formatSignedPct, formatVolume } from "../lib/format";
+import {
+  formatPrice,
+  formatSignedCurrency,
+  formatSignedPct,
+  formatTickPrice,
+  formatVolume,
+} from "../lib/format";
 import { getDict, TIMEFRAME_LABELS } from "../lib/i18n";
 import { isMacOS } from "../lib/tauri";
 import { subscribeLiveBarUpdates, useTradingStore } from "../store/useTradingStore";
@@ -445,7 +451,7 @@ export const ChartPanel: React.FC = () => {
         lock: true,
         points: [{ timestamp: anchorTs, value: pos.avgCost }],
         extendData: {
-          label: `${t.avgCostLine} ${pos.avgCost.toFixed(2)}`,
+          label: `${t.avgCostLine} ${formatTickPrice(pos.avgCost, pos.minTick)}`,
           color: resolvedTheme === "dark" ? "#d49b00" : "#b87400",
           dashed: true,
         } satisfies TradingRefExtend,
@@ -463,12 +469,27 @@ export const ChartPanel: React.FC = () => {
     for (const ord of activeOrders) {
       const px = ord.limitPrice ?? ord.stopPrice ?? 0;
       if (px <= 0) continue;
-      const prefix =
-        ord.orderType === "STP"
-          ? t.stopLine
+      const isBracketChild = (ord.parentId ?? 0) > 0;
+      const prefix = isBracketChild
+        ? ord.orderType === "LMT"
+          ? t.takeProfitLine
+          : t.stopLossLine
+        : ord.orderType === "TRAIL"
+          ? t.trailLine
+          : ord.orderType === "STP"
+            ? t.stopLine
+            : ord.side === "BUY"
+              ? t.limitBuyLine
+              : t.limitSellLine;
+      const lineColor = isBracketChild
+        ? ord.orderType === "LMT"
+          ? "#00c087"
+          : "#f6465d"
+        : ord.orderType === "TRAIL"
+          ? "#f59e0b"
           : ord.side === "BUY"
-            ? t.limitBuyLine
-            : t.limitSellLine;
+            ? "#2563eb"
+            : "#e53e56";
       chart.createOverlay({
         name: "tradingRefLine",
         groupId: "trading-refs",
@@ -476,8 +497,8 @@ export const ChartPanel: React.FC = () => {
         lock: true,
         points: [{ timestamp: anchorTs, value: px }],
         extendData: {
-          label: `${prefix} ${px.toFixed(2)}`,
-          color: ord.side === "BUY" ? "#2563eb" : "#e53e56",
+          label: `${prefix} ${formatTickPrice(px, ord.minTick)}`,
+          color: lineColor,
           dashed: true,
         } satisfies TradingRefExtend,
       });
